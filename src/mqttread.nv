@@ -1,0 +1,236 @@
+// mqttread.nv — the load-bearing interface: an MQTT reader that
+// performs nothing.
+//
+// Every body here is a `todo()`; the signatures are the design.
+//
+// THE SHAPE, AND WHY IT IS THIS ONE
+//
+// `mqtt-codec-nv` is a `core` package, so its budget is no effects at
+// all: no socket, no keep-alive timer, no reconnect, no session store.
+// An MQTT connection is a byte stream that arrives in whatever pieces
+// TCP felt like.  The two are reconciled by a FEED-AND-DRAIN STATE
+// MACHINE: the host holds the connection, hands this package whatever
+// bytes it has, and takes back the packets those bytes completed.
+//
+//     var r = mqttread.reader(Mqtt50, mqttread.default_limits())
+//     let step = mqttread.feed(r, chunk)!      // as many times as you like
+//     let more = mqttread.take(step.reader)!   // until `packet` is None
+//
+// `packet: None` means "not yet" rather than "never", which on a socket
+// is the ordinary case.  That is the same line `hci-codec-nv` draws
+// between its `Scan` and its `DecodeError`, and it is drawn here for
+// the same reason.
+//
+// THE VERSION IS ON THE READER, AND A BROKER CHANGES IT
+//
+// A broker does not know which version a connection speaks until it has
+// read that connection's CONNECT, and the CONNECT itself is
+// version-independent up to its protocol level byte.  So a reader is
+// made at `Mqtt311`, the CONNECT is read, and `with_version` gives back
+// a reader for what it said.  A codec that had taken the version as a
+// build flag or a package-level constant could not have served a broker
+// at all.
+//
+// WHAT THE READER WILL NOT DO
+//
+// It does not answer a PINGREQ, it does not track in-flight message
+// identifiers, and it does not expire a session.  All three are things
+// an endpoint must do and all three need a clock or a store, which is
+// what mqtt-nv is for.  This half is the half that runs on the device.
+
+// MqttScan is what a look at a partial buffer concluded.
+//
+// The framing arithmetic separated from the buffer, so a caller with a
+// buffer of its own can use the remaining-length rule without adopting
+// this package's state.  Deliberately the same two variant names
+// `hci-codec-nv` and `websocket-codec-nv` use, because it answers the
+// same question.
+pub enum MqttScan
+    // The buffer holds a prefix: the remaining length is not all there,
+    // or it is and the packet body is still arriving.
+    NeedMore
+    // A whole packet is at the front, `length` bytes long including the
+    // fixed header.
+    Complete(length: Int)
+    // The first byte's packet type is 0 or 15, which MQTT reserves.
+    // There is no resynchronising in MQTT — the stream has no framing
+    // outside the packets themselves — so a caller that meets this
+    // closes the connection.
+    BadFirstByte(byte: Int)
+
+// MqttLimits is what a reader will refuse to grow past.
+//
+// Both bounds exist because the unbounded version is a denial of
+// service that costs the attacker one open socket, and because a device
+// with 64 KiB of RAM has to be able to say so: MQTT 5.0 makes
+// `Maximum Packet Size` a property a client announces at CONNECT, and
+// this is the number it announces.
+pub struct MqttLimits
+    // The largest whole packet, fixed header included.  Exceeding it is
+    // `PacketTooLarge`, and MQTT 5.0 answers it with
+    // `REASON_PACKET_TOO_LARGE`.
+    max_packet: Int
+    // The most properties one packet's property section may hold.  A
+    // separate bound because a packet can be within its size limit and
+    // still carry ten thousand one-byte user properties.
+    max_properties: Int
+
+// MqttStep is a reader and the one packet that came out of it, if one
+// did.
+//
+// A struct rather than a tuple because a tuple's components come out
+// only through `match`, which reads badly for a value whose two halves
+// are used at different places: the caller reassigns one and dispatches
+// on the other.
+pub struct MqttStep
+    reader: MqttReader
+    // `None` means "no complete packet in what I have been given yet",
+    // which on a socket is the ordinary case and not a fault.
+    packet: ?MqttPacket
+
+// MqttReader is the state between "some bytes turned up" and "here is a
+// packet".
+//
+// Opaque: the fields are here because a struct needs them, and a caller
+// that reaches into one has coupled itself to a buffering decision this
+// package intends to change.
+pub struct MqttReader
+    version: MqttVersion
+    limits: MqttLimits
+    pending: [u8]
+    consumed: Int
+
+// MqttDrained is a reader and every packet a drain produced.
+pub struct MqttDrained
+    reader: MqttReader
+    packets: [MqttPacket]
+
+// default_limits is a packet of 256 KiB and 256 properties.
+//
+// What a broker on a server survives with.  A device wants
+// `embedded_limits`.
+pub fn default_limits() -> MqttLimits
+    todo("mqtt-codec-nv.mqttread.default_limits")
+
+// embedded_limits is a packet of 1 KiB and 16 properties.
+//
+// The number a microcontroller announces as its MQTT 5.0
+// `Maximum Packet Size`, and the reason that property exists: a device
+// that cannot hold a 256 KiB retained message needs to say so before
+// one is sent to it.  Named rather than left to each device caller to
+// invent.
+pub fn embedded_limits() -> MqttLimits
+    todo("mqtt-codec-nv.mqttread.embedded_limits")
+
+// reader is a reader holding nothing, for one protocol version.
+//
+// A broker makes one at `Mqtt311`, reads the CONNECT, and calls
+// `with_version` with what the protocol level byte said.
+pub fn reader(version: MqttVersion, limits: MqttLimits) -> MqttReader
+    todo("mqtt-codec-nv.mqttread.reader")
+
+// with_version is the same reader, reading the other version from here
+// on.
+//
+// Keeps whatever bytes are buffered, because a client that pipelined a
+// SUBSCRIBE behind its CONNECT has already sent them and they are the
+// new version's.  This is the one seam where a broker's two-version
+// support lives, and it is one function rather than a second reader
+// type because the buffer must not be dropped across it.
+pub fn with_version(r: MqttReader, version: MqttVersion) -> MqttReader
+    todo("mqtt-codec-nv.mqttread.with_version")
+
+// scan is how much of the front of `buf` is one packet.
+//
+// Reads the first byte and then the remaining-length varint after it,
+// and does not copy or validate anything else.  A caller that only
+// needs to split a stream into packets — a capture tool, a proxy that
+// forwards without inspecting — uses this and never decodes.
+//
+// ```novo
+// use mqttread
+//
+// fn main() [io]
+//     // A PINGREQ: type 12, remaining length 0.
+//     match mqttread.scan([0xC0 as u8, 0x00 as u8])
+//         Complete(n)    => println("${n}")       // 2
+//         NeedMore       => println("not yet")
+//         BadFirstByte(_) => println("no such packet type")
+// ```
+pub fn scan(buf: [u8]) -> MqttScan
+    todo("mqtt-codec-nv.mqttread.scan")
+
+// feed adds bytes and takes one packet, if the addition completed one.
+//
+// Drains ONE packet.  A feed carrying three leaves two inside, and
+// `take` is what gets them; `drain` is that loop written once.
+pub fn feed(r: MqttReader, bytes: [u8]) -> Result<MqttStep, MqttDecodeError>
+    todo("mqtt-codec-nv.mqttread.feed")
+
+// feed_byte adds one byte and takes a packet if it completed one.
+//
+// The shape an interrupt handler wants: it has a byte, not a slice, and
+// nothing to allocate to pass it.  hci-codec-nv carries the same
+// function for the same reason, and MQTT over a serial link to a
+// cellular module is the case that needs it here.
+pub fn feed_byte(r: MqttReader, byte: Int) -> Result<MqttStep, MqttDecodeError>
+    todo("mqtt-codec-nv.mqttread.feed_byte")
+
+// take takes one packet if a complete one is already buffered, adding
+// nothing.
+pub fn take(r: MqttReader) -> Result<MqttStep, MqttDecodeError>
+    todo("mqtt-codec-nv.mqttread.take")
+
+// pending_len is how many bytes the reader is holding.
+//
+// For a caller that bounds its own buffering, and for a supervisor that
+// wants to notice a peer sitting on half a packet forever.
+pub fn pending_len(r: MqttReader) -> Int
+    todo("mqtt-codec-nv.mqttread.pending_len")
+
+// offset is how many bytes this reader has consumed since it was made.
+pub fn offset(r: MqttReader) -> Int
+    todo("mqtt-codec-nv.mqttread.offset")
+
+// version_of is the version this reader is reading.
+pub fn version_of(r: MqttReader) -> MqttVersion
+    todo("mqtt-codec-nv.mqttread.version_of")
+
+// decode reads one whole packet out of a byte list, for a caller that
+// already has the bytes.
+//
+// The pair to `scan`: `scan` says how many bytes one packet is, this
+// turns exactly those bytes into a packet.  A test harness, a capture
+// reader and a fuzzer all want this rather than the state machine.
+pub fn decode(bytes: [u8], version: MqttVersion,
+              limits: MqttLimits) -> Result<MqttPacket, MqttDecodeError>
+    todo("mqtt-codec-nv.mqttread.decode")
+
+// protocol_level_of reads the protocol level byte out of a CONNECT's
+// bytes without decoding the rest of it.
+//
+// What a broker calls between accepting a connection and knowing which
+// version to read it as: the CONNECT's first fields are identical in
+// both versions, so the level can be read before anything that differs.
+// `None` when the buffer does not hold enough of a CONNECT yet, or does
+// not hold one at all.
+pub fn protocol_level_of(buf: [u8]) -> ?Int
+    todo("mqtt-codec-nv.mqttread.protocol_level_of")
+
+// drain reads from `src` until it stops giving, and returns every
+// packet that came out.
+//
+// THE LOAD-BEARING SIGNATURE OF THIS PACKAGE.  `S: Read[e]` binds the
+// effect parameter of the standard library's `Read` trait and the
+// clause is `[e]`, so the row means "whatever the impl behind `S`
+// supplies": `[io, net]` against a `TcpStream`, nothing against an
+// in-memory `Buffer`.  Naming `[e]` has not spent an effect — it has
+// said "whatever you hand me" — which is what lets a `core` package
+// offer the read-until-empty loop instead of making every caller write
+// it (SPEC § 5.6).
+//
+// It is the ONLY function in the package with a row, and the only one
+// that could have had one: everything else takes bytes the caller
+// already holds.
+pub fn drain<S: Read[e]>(r: MqttReader, src: S) -> Result<MqttDrained, MqttDecodeError> [e]
+    todo("mqtt-codec-nv.mqttread.drain")

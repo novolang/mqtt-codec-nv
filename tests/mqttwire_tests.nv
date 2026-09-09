@@ -1,0 +1,159 @@
+// tests/mqttwire_tests.nv — the API tests for the version, the QoS and
+// the variable-length integer, written against the signatures.
+//
+// They COMPILE today and they FAIL at run with `not implemented`.
+//
+// The varint vectors are the specification's own table: 0, 127, 128,
+// 16383, 16384, 2097151, 2097152, 268435455 are the eight boundaries,
+// and a hand-written MQTT parser gets one of them wrong.
+
+use std.test
+use mqttwire
+
+@test
+fn test_the_protocol_constants_are_the_specification_s() [io]
+    // Real today: the constants are the one part of an interface that
+    // needs no body.
+    test.case("the names and the levels")
+    test.assert(mqttwire.PROTOCOL_NAME == "MQTT")
+    test.assert(mqttwire.PROTOCOL_LEVEL_311 == 4)
+    test.assert(mqttwire.PROTOCOL_LEVEL_50 == 5)
+    test.assert(mqttwire.VARINT_MAX == 268435455)
+    test.assert(mqttwire.VARINT_MAX_BYTES == 4)
+
+@test
+fn test_a_version_round_trips_through_its_protocol_level() [io]
+    test.case("version_level")
+    test.assert(mqttwire.version_level(Mqtt311) == 4)
+    test.assert(mqttwire.version_level(Mqtt50) == 5)
+
+    test.case("version_of")
+    match mqttwire.version_of(5)
+        Some(Mqtt50) => test.assert(true)
+        _            => test.fail("level 5 is MQTT 5.0")
+
+    test.case("and level 3 is MQTT 3.1, which this package does not speak")
+    match mqttwire.version_of(3)
+        None    => test.assert(true)
+        Some(_) => test.fail("3.1 has a different protocol name")
+
+@test
+fn test_there_are_exactly_three_qualities_of_service() [io]
+    test.case("qos_number")
+    test.assert(mqttwire.qos_number(AtMostOnce) == 0)
+    test.assert(mqttwire.qos_number(AtLeastOnce) == 1)
+    test.assert(mqttwire.qos_number(ExactlyOnce) == 2)
+
+    test.case("qos_of")
+    match mqttwire.qos_of(2)
+        Some(ExactlyOnce) => test.assert(true)
+        _                 => test.fail("2 is the assured-delivery level")
+
+    test.case("and 3 is the reserved pattern, not a fourth level")
+    match mqttwire.qos_of(3)
+        None    => test.assert(true)
+        Some(_) => test.fail("MQTT has three qualities of service")
+
+@test
+fn test_a_varint_occupies_the_bytes_the_specification_says() [io]
+    // The eight boundaries.  A parser that gets one of these wrong
+    // reads a packet's length as a different number than its peer
+    // wrote, which desynchronises the stream permanently.
+    test.case("varint_len")
+    test.assert(mqttwire.varint_len(0) == 1)
+    test.assert(mqttwire.varint_len(127) == 1)
+    test.assert(mqttwire.varint_len(128) == 2)
+    test.assert(mqttwire.varint_len(16383) == 2)
+    test.assert(mqttwire.varint_len(16384) == 3)
+    test.assert(mqttwire.varint_len(2097151) == 3)
+    test.assert(mqttwire.varint_len(2097152) == 4)
+    test.assert(mqttwire.varint_len(268435455) == 4)
+
+    test.case("and a value with no encoding says so")
+    test.assert(mqttwire.varint_len(268435456) == -1)
+    test.assert(mqttwire.varint_len(-1) == -1)
+
+@test
+fn test_a_varint_round_trips() [io]
+    test.case("128 is two bytes, 0x80 0x01")
+    match mqttwire.encode_varint(128)
+        Err(_)    => test.fail("128 is in range")
+        Ok(bytes) =>
+            test.assert(list.len(bytes) == 2)
+            test.assert(bytes[0] as Int == 0x80)
+            test.assert(bytes[1] as Int == 0x01)
+            match mqttwire.decode_varint(bytes, 0)
+                VarIntValue(v, n) =>
+                    test.assert(v == 128)
+                    test.assert(n == 2)
+                VarIntNeedMore    => test.fail("both bytes are there")
+                VarIntTooLong     => test.fail("two bytes is not too long")
+
+@test
+fn test_a_varint_out_of_range_is_refused_rather_than_truncated() [io]
+    // A codec that truncated would produce a packet whose declared
+    // length disagreed with its bytes, which the peer cannot recover
+    // from.
+    test.case("one past the maximum")
+    match mqttwire.encode_varint(268435456)
+        Ok(_)  => test.fail("there is no encoding for that value")
+        Err(e) =>
+            match e
+                VarIntOutOfRange(v) => test.assert(v == 268435456)
+                _                   => test.fail("the refusal names the value")
+
+@test
+fn test_the_three_varint_outcomes_are_three_and_not_two() [io]
+    // "the bytes have not all arrived" and "the peer sent a fifth
+    // continuation byte" are different things, and a reader that
+    // conflated them either waits forever on a malformed stream or
+    // refuses a legitimate partial one.
+    test.case("a prefix")
+    match mqttwire.decode_varint([0x80 as u8], 0)
+        VarIntNeedMore    => test.assert(true)
+        VarIntTooLong     => test.fail("one continuation byte is not five")
+        VarIntValue(_, _) => test.fail("its continuation bit is set")
+
+    test.case("a fifth byte")
+    let five = [0x80 as u8, 0x80 as u8, 0x80 as u8, 0x80 as u8, 0x01 as u8]
+    match mqttwire.decode_varint(five, 0)
+        VarIntTooLong     => test.assert(true)
+        VarIntNeedMore    => test.fail("waiting for a sixth would never end")
+        VarIntValue(_, _) => test.fail("the encoding is at most four bytes")
+
+@test
+fn test_a_varint_is_read_at_an_offset_rather_than_out_of_a_slice() [io]
+    // MQTT nests these — a packet's remaining length, a property
+    // section's length inside it, a string's length inside that — and
+    // slicing at every level is three allocations per packet on the
+    // path that has to be cheap.
+    test.case("at: 2")
+    match mqttwire.decode_varint([0xFF as u8, 0xFF as u8, 0x7F as u8], 2)
+        VarIntValue(v, n) =>
+            test.assert(v == 127)
+            test.assert(n == 1)
+        _                 => test.fail("byte 2 is a complete one-byte varint")
+
+@test
+fn test_a_string_round_trips_through_its_length_prefix() [io]
+    test.case("encode_string")
+    match mqttwire.encode_string("MQTT")
+        Err(_)    => test.fail("that is the protocol name itself")
+        Ok(bytes) =>
+            test.assert(list.len(bytes) == 6)
+            test.assert(bytes[0] as Int == 0)
+            test.assert(bytes[1] as Int == 4)
+            match mqttwire.decode_string(bytes, 0)
+                Err(_)  => test.fail("what encode wrote, decode reads")
+                Ok(got) =>
+                    test.assert(got.value == "MQTT")
+                    test.assert(got.bytes == 6)
+
+@test
+fn test_a_string_mqtt_forbids_is_refused() [io]
+    test.case("is_valid_mqtt_string")
+    test.assert(mqttwire.is_valid_mqtt_string("sport/tennis"))
+    test.assert(mqttwire.is_valid_mqtt_string(""))
+
+    test.case("and a string too long for its two-byte prefix is not")
+    test.assert(not mqttwire.is_valid_mqtt_string(str.repeat("a", 65536)))

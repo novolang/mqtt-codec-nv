@@ -1,0 +1,35 @@
+[package]
+name        = "mqtt-codec-nv"
+version     = "0.0.1"
+description = "MQTT 3.1.1 and 5.0 packets to and from bytes with no socket under them: every control packet as a typed value, the variable-length integer, topic-name and topic-filter validation with the wildcard-matching rule as a pure function, QoS as a type, and a feed-and-drain reader.  Interface only — every body is a todo()."
+license     = "Apache-2.0"
+
+# An INTERFACE release: every `pub fn` body is a `todo()`, so the
+# signatures and the effect rows are published and nothing is
+# implemented.  `novo pkg publish` recognises the shape and requires
+# both the draft stability and the 0.0.x version; the first
+# implementation is the 0.1.0 published over it.
+stability   = "draft"
+
+# `core`: packets in, packets out, and no connection.  MQTT's whole
+# reason to exist is the constrained device, so this half of it has to
+# be the half that costs nothing — no socket, no keep-alive timer, no
+# retry, no session store.  Every one of those lives in mqtt-nv above
+# it.  The one function that takes a stream — `mqttread.drain` — binds
+# the standard library's `Read[e]` rather than naming an effect
+# (SPEC § 5.6).
+layer       = "core"
+
+category    = "networking"
+
+tags        = ["mqtt", "mqtt5", "mqtt311", "codec", "packet", "sans-io", "iot", "embedded", "pubsub"]
+repository  = "https://github.com/novolang/mqtt-codec-nv"
+maintainers = ["novo-lang"]
+
+[docs.pages]
+"README.md" = "MQTT packets, without a broker"
+
+[dependencies]
+# None.  A packet codec over `[u8]` needs the language and nothing
+# else, which is the property that lets it sit under both a broker on a
+# server and a client on a microcontroller.

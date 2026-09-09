@@ -1,0 +1,179 @@
+// mqtttopic.nv — topic names, topic filters, and the matching rule.
+//
+// Every body here is a `todo()`; the signatures are the design.
+//
+// THE MATCH IS A PURE FUNCTION, AND THAT IS THE POINT OF THE MODULE
+//
+//     pub fn matches(filter: Str, name: Str) -> Bool
+//
+// Everything a broker does is downstream of this one predicate, and
+// every broker that has ever been written has got some corner of it
+// wrong.  Making it a function with no state, no allocation and no
+// dependency on anything else in this package means it can be tested
+// against the specification's own table, fuzzed against a reference
+// implementation, and called from a subscription index without dragging
+// a codec in.
+//
+// The corners, each of which is an assertion in `tests/`:
+//
+//   - `#` matches the parent level too: `sport/#` matches `sport`.
+//   - `+` matches ONE level and matches an EMPTY one: `sport/+/x`
+//     matches `sport//x`.
+//   - A topic beginning `$` is matched by neither `#` nor `+` at the
+//     first level.  `$SYS/#` matches `$SYS/a`; `#` does not.
+//   - A filter is a filter and a name is a name: a PUBLISH topic with a
+//     wildcard in it is a protocol error, not a broadcast.
+//
+// WHY EVERY CHECK COMES IN TWO FORMS
+//
+// `is_valid_topic_name` answers a caller that wants to branch;
+// `topic_name_fault` answers one that wants to tell a person WHY, with
+// the byte offset.  A single function returning `?MqttTopicFault` would
+// have made the common case read `if topic_name_fault(t) == None`,
+// which is a double negative in a hot path.
+
+// MqttTopicFault is why a string is not a legal topic name or topic
+// filter.
+//
+// Every variant that can carry a position does, because a topic is a
+// thing a person typed into a configuration file and "byte 14" is what
+// they can act on.
+pub enum MqttTopicFault
+    // An empty string.  MQTT requires at least one character; a topic
+    // of zero length is a protocol error and not a wildcard.
+    EmptyTopic
+    // More than 65,535 bytes, which is what the two-byte length prefix
+    // can hold.
+    TopicTooLong(bytes: Int)
+    // A `+` or a `#` in a topic NAME.  A PUBLISH carrying one is a
+    // protocol error rather than a broadcast, and this is the refusal
+    // that says so.
+    WildcardInName(at: Int)
+    // A U+0000, which MQTT forbids anywhere in a string.
+    NulInTopic(at: Int)
+    // A `#` that is not the last character of the filter.  `sport/#/x`
+    // is not a filter; `#` matches the rest and there is no rest after
+    // it.
+    MultiLevelNotLast(at: Int)
+    // A `+` or `#` that shares a level with other characters.
+    // `sport+` is not a filter — a wildcard is a whole level or it is
+    // an ordinary character, and MQTT chose the former.
+    WildcardNotWholeLevel(at: Int)
+    // Bytes that are not well-formed UTF-8, or a surrogate code point,
+    // which the specification calls out because a naive encoder emits
+    // them.
+    BadUtf8Topic(at: Int)
+    // A `$share/` filter with an empty share name: `$share//x`.
+    EmptyShareGroup
+    // A `+` or `#` inside a `$share/` group name, which MQTT 5.0
+    // § 4.8.2 forbids.
+    WildcardInShareGroup(at: Int)
+    // A shared subscription in MQTT 3.1.1, which has none.
+    SharedSubscriptionNotInVersion
+
+// is_valid_topic_name says whether a string may be a PUBLISH topic.
+//
+// No wildcards, no U+0000, at least one character, at most 65,535
+// bytes, well-formed UTF-8.
+//
+// ```novo
+// use mqtttopic
+//
+// fn main() [io]
+//     println("${mqtttopic.is_valid_topic_name("sport/tennis")}")   // true
+//     println("${mqtttopic.is_valid_topic_name("sport/+")}")        // false
+// ```
+pub fn is_valid_topic_name(name: Str) -> Bool
+    todo("mqtt-codec-nv.mqtttopic.is_valid_topic_name")
+
+// is_valid_topic_filter says whether a string may be a SUBSCRIBE
+// filter.
+//
+// Wildcards allowed, in the two places MQTT allows them: `+` as a whole
+// level anywhere, `#` as a whole level at the end.
+pub fn is_valid_topic_filter(filter: Str) -> Bool
+    todo("mqtt-codec-nv.mqtttopic.is_valid_topic_filter")
+
+// topic_name_fault is why a string is not a legal topic name, or `None`
+// if it is one.
+//
+// The form for a caller that has to tell a person what is wrong with
+// the topic in their configuration file.
+pub fn topic_name_fault(name: Str) -> ?MqttTopicFault
+    todo("mqtt-codec-nv.mqtttopic.topic_name_fault")
+
+// topic_filter_fault is why a string is not a legal topic filter, or
+// `None` if it is one.
+pub fn topic_filter_fault(filter: Str) -> ?MqttTopicFault
+    todo("mqtt-codec-nv.mqtttopic.topic_filter_fault")
+
+// matches says whether a topic name is delivered to a subscription
+// holding this filter.
+//
+// THE ONE FUNCTION EVERY BROKER IS BUILT ON.  Pure, allocation-free,
+// and independent of everything else in this package, so it can be
+// tested against the specification's own table and called from a
+// subscription index without a codec attached.
+//
+// `false` when either argument is not legal — an invalid filter matches
+// nothing, and an invalid name is delivered nowhere — rather than a
+// `Result`, because a subscription index calls this once per
+// subscription per message and both arguments were validated when they
+// arrived.
+//
+// ```novo
+// use mqtttopic
+//
+// fn main() [io]
+//     // `#` matches the parent level too.
+//     println("${mqtttopic.matches("sport/#", "sport")}")            // true
+//     // `+` matches one level, including an empty one.
+//     println("${mqtttopic.matches("sport/+/x", "sport//x")}")       // true
+//     // and neither wildcard reaches a $-topic at the first level.
+//     println("${mqtttopic.matches("#", "\$SYS/broker")}")            // false
+// ```
+pub fn matches(filter: Str, name: Str) -> Bool
+    todo("mqtt-codec-nv.mqtttopic.matches")
+
+// level_count is how many levels a topic or filter has — the number of
+// `/`-separated segments.
+//
+// `"a"` is one, `"a/b"` is two, `"/"` is two (both empty), and `""` is
+// zero.  For a subscription index that buckets by depth before it
+// matches, which is the cheapest thing a broker can do to avoid calling
+// `matches` at all.
+pub fn level_count(topic: Str) -> Int
+    todo("mqtt-codec-nv.mqtttopic.level_count")
+
+// is_dollar_topic says whether a topic's first level begins with `$`.
+//
+// The rule that keeps `#` from subscribing to a broker's own statistics
+// by accident.  Exported because a broker publishing its `$SYS` tree
+// needs the same answer.
+pub fn is_dollar_topic(name: Str) -> Bool
+    todo("mqtt-codec-nv.mqtttopic.is_dollar_topic")
+
+// is_shared_filter says whether a filter is a shared subscription —
+// `$share/<group>/<filter>` (MQTT 5.0 § 4.8.2).
+//
+// MQTT 3.1.1 has no shared subscriptions, so a broker speaking it
+// refuses one with `SharedSubscriptionNotInVersion`.  This predicate
+// answers without regard to version, because recognising the shape is
+// what tells a broker to refuse.
+pub fn is_shared_filter(filter: Str) -> Bool
+    todo("mqtt-codec-nv.mqtttopic.is_shared_filter")
+
+// share_group is the group name of a shared subscription, or `None` for
+// a filter that is not one.
+pub fn share_group(filter: Str) -> ?Str
+    todo("mqtt-codec-nv.mqtttopic.share_group")
+
+// share_filter is the filter part of a shared subscription — what
+// `matches` should actually be given — or `None` for a filter that is
+// not one.
+//
+// The split exists because a broker matches on the second half and
+// load-balances on the first, and a broker that passed the whole
+// `$share/g/sport/#` string to `matches` would deliver nothing.
+pub fn share_filter(filter: Str) -> ?Str
+    todo("mqtt-codec-nv.mqtttopic.share_filter")

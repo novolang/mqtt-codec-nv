@@ -1,0 +1,193 @@
+// mqttwire.nv — MQTT's two protocol versions, its three qualities of
+// service, and the variable-length integer everything else is measured
+// in.
+//
+// Every body here is a `todo()`; the signatures are the design.
+//
+// THE VERSION IS A PARAMETER, NOT A BUILD FLAG
+//
+// MQTT 3.1.1 and MQTT 5.0 are the same shape with a property section
+// bolted into every packet, and a real deployment has both on the wire
+// at once — a broker answers 3.1.1 clients and 5.0 clients on the same
+// port, and it learns which each one is from that connection's CONNECT.
+// So `MqttVersion` is an argument to every encode and a field on the
+// reader, and there is no compile-time choice anywhere in this package.
+// A codec that made it one would be a codec a broker cannot use.
+//
+// THE VARIABLE-LENGTH INTEGER IS WHY MQTT IS SMALL
+//
+// Every length in MQTT is one to four bytes with seven bits of payload
+// each, so a two-byte packet really is two bytes.  It is also the one
+// place a hand-written MQTT parser most reliably has a bug, because the
+// terminating condition is a bit in the byte rather than a count, and a
+// peer that sends five continuation bytes must be refused rather than
+// looped over.  `MqttVarInt` is that refusal as a variant.
+
+// MqttVersion is which of the two protocols a packet belongs to.
+//
+// `Mqtt311` is the one every constrained device speaks and the one a
+// broker must keep speaking; `Mqtt50` adds properties, reason codes on
+// nearly every packet, and the AUTH packet.  `kind_in_version` and
+// `MqttDecodeError.PacketNotInVersion` are how the difference is
+// enforced rather than assumed.
+pub enum MqttVersion
+    // MQTT 3.1.1 — OASIS, 2014.  Protocol level 4.
+    Mqtt311
+    // MQTT 5.0 — OASIS, 2019.  Protocol level 5.
+    Mqtt50
+
+// MqttQos is how hard the protocol tries to deliver a message.
+//
+// A type rather than an `Int` because there are exactly three, the
+// fourth bit pattern (3) is a protocol error rather than a fourth
+// level, and the difference between them decides whether a packet
+// identifier is present at all — which is a shape question and not a
+// number question.
+pub enum MqttQos
+    // 0 — fire and forget.  No packet identifier, no acknowledgement.
+    AtMostOnce
+    // 1 — acknowledged delivery, and duplicates are possible.  PUBACK.
+    AtLeastOnce
+    // 2 — assured delivery, exactly once.  PUBREC, PUBREL, PUBCOMP.
+    ExactlyOnce
+
+// MqttVarInt is what reading a variable-length integer concluded.
+//
+// Three outcomes and not two: "the bytes have not all arrived" and
+// "the peer sent a fifth continuation byte" are different things, and a
+// reader that conflated them either waits forever on a malformed
+// stream or refuses a legitimate partial one.
+pub enum MqttVarInt
+    // Fewer bytes than the encoding needs, and the last one present had
+    // its continuation bit set.
+    VarIntNeedMore
+    // A fifth byte, which the encoding does not have.  The maximum is
+    // four bytes and 268,435,455.
+    VarIntTooLong
+    // A value, and how many bytes it took.
+    VarIntValue(value: Int, bytes: Int)
+
+// The largest value MQTT's variable-length integer can hold, and so the
+// largest remaining length a packet may declare: 268,435,455.
+pub const VARINT_MAX = 268435455
+
+// The most bytes one variable-length integer occupies.
+pub const VARINT_MAX_BYTES = 4
+
+// The protocol name every CONNECT carries, in both versions.
+pub const PROTOCOL_NAME = "MQTT"
+
+// The protocol level byte MQTT 3.1.1 puts in its CONNECT.
+pub const PROTOCOL_LEVEL_311 = 4
+
+// The protocol level byte MQTT 5.0 puts in its CONNECT.
+pub const PROTOCOL_LEVEL_50 = 5
+
+// version_level is the protocol level byte a version puts in its
+// CONNECT.
+pub fn version_level(v: MqttVersion) -> Int
+    todo("mqtt-codec-nv.mqttwire.version_level")
+
+// version_of reads a protocol level byte, and refuses one that names
+// neither version.
+//
+// Level 3 is MQTT 3.1, which this package does not speak: it has a
+// different protocol name in its CONNECT and a shorter client
+// identifier limit, and a codec that half-accepted it would be
+// accepting a packet it cannot answer.
+pub fn version_of(level: Int) -> ?MqttVersion
+    todo("mqtt-codec-nv.mqttwire.version_of")
+
+// qos_number is the two-bit value a QoS goes on the wire as.
+pub fn qos_number(q: MqttQos) -> Int
+    todo("mqtt-codec-nv.mqttwire.qos_number")
+
+// qos_of reads a two-bit QoS, and refuses 3.
+//
+// `None` for 3, which is the reserved pattern rather than a fourth
+// level, and for anything outside `0 ..= 3`.
+pub fn qos_of(n: Int) -> ?MqttQos
+    todo("mqtt-codec-nv.mqttwire.qos_of")
+
+// varint_len is how many bytes a value occupies as a variable-length
+// integer: 1, 2, 3 or 4.
+//
+// `-1` for a value outside `0 ..= VARINT_MAX`, which is not
+// representable at all.  A caller sizing a buffer wants this before it
+// encodes anything.
+//
+// ```novo
+// use mqttwire
+//
+// fn main() [io]
+//     println("${mqttwire.varint_len(127)}")      // 1
+//     println("${mqttwire.varint_len(128)}")      // 2
+//     println("${mqttwire.varint_len(268435455)}") // 4
+// ```
+pub fn varint_len(n: Int) -> Int
+    todo("mqtt-codec-nv.mqttwire.varint_len")
+
+// encode_varint is a value as one to four bytes.
+//
+// Refuses a value outside `0 ..= VARINT_MAX`, because there is no
+// encoding for one and a codec that truncated would produce a packet
+// whose declared length disagreed with its bytes.
+pub fn encode_varint(n: Int) -> Result<[u8], MqttEncodeError>
+    todo("mqtt-codec-nv.mqttwire.encode_varint")
+
+// decode_varint reads a variable-length integer starting at `at`.
+//
+// Does not copy and does not allocate: it reads at most four bytes of
+// the list it was given.  `at` is a parameter rather than a slice,
+// because MQTT nests these — a packet's remaining length, then a
+// property section's length inside it, then a variable-length string's
+// length inside that — and slicing at every level is three allocations
+// per packet on the path that has to be cheap.
+//
+// ```novo
+// use mqttwire
+//
+// fn main() [io]
+//     match mqttwire.decode_varint([0x80 as u8, 0x01 as u8], 0)
+//         VarIntValue(v, n) => println("${v} in ${n} byte(s)")   // 128 in 2
+//         VarIntNeedMore    => println("not all here")
+//         VarIntTooLong     => println("no such encoding")
+// ```
+pub fn decode_varint(bytes: [u8], at: Int) -> MqttVarInt
+    todo("mqtt-codec-nv.mqttwire.decode_varint")
+
+// encode_string is an MQTT UTF-8 string: two big-endian length bytes,
+// then the bytes.
+//
+// Refuses a string over 65,535 bytes, and one containing a code point
+// MQTT forbids — U+0000, and the surrogate range, which the
+// specification calls out because a naive UTF-8 encoder emits them.
+pub fn encode_string(s: Str) -> Result<[u8], MqttEncodeError>
+    todo("mqtt-codec-nv.mqttwire.encode_string")
+
+// decode_string reads an MQTT UTF-8 string starting at `at`.
+//
+// Returns the string and how many bytes it occupied including the
+// length prefix, so a caller walking a packet advances by the second
+// without measuring the first.
+pub fn decode_string(bytes: [u8], at: Int) -> Result<MqttStringAt, MqttDecodeError>
+    todo("mqtt-codec-nv.mqttwire.decode_string")
+
+// MqttStringAt is a string read out of a packet and the number of bytes
+// it occupied.
+//
+// A struct rather than a tuple because both halves are used at
+// different places: the caller keeps the value and advances a cursor by
+// the length, and a tuple would make it destructure both to use either.
+pub struct MqttStringAt
+    value: Str
+    bytes: Int
+
+// is_valid_mqtt_string says whether a string may go in an MQTT packet:
+// at most 65,535 bytes of UTF-8, no U+0000, no surrogate.
+//
+// Exported because a caller building a client identifier or a user
+// property from user input needs the same answer the encoder needs, and
+// a caller that re-derived it would derive it differently.
+pub fn is_valid_mqtt_string(s: Str) -> Bool
+    todo("mqtt-codec-nv.mqttwire.is_valid_mqtt_string")

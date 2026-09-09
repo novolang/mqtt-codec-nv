@@ -1,0 +1,211 @@
+// tests/mqtttopic_tests.nv — the API tests for topic validation and
+// the matching rule, written against the signatures.
+//
+// They COMPILE today and they FAIL at run, with `not implemented:
+// mqtt-codec-nv.mqtttopic.<fn>` from the `todo()` that is each body.
+//
+// The cases are the MQTT specification's own table, plus the four
+// corners every broker gets wrong at least once.
+//
+// EVERY `$` IN THIS FILE IS WRITTEN `\$`.  `$name` in a string literal
+// is interpolation, and MQTT's two reserved prefixes — `$SYS` for a
+// broker's own statistics and `$share/` for a shared subscription —
+// both begin with one.  The escape is not optional and it is not
+// cosmetic: an undefined UPPER-CASE interpolation name reaches codegen
+// and produces invalid LLVM IR rather than an E2003, which is
+// `an-undefined-uppercase-interpolation-name-reaches-codegen-instead-of-e2003`,
+// filed from this lane.
+
+use std.test
+use mqtttopic
+
+@test
+fn test_an_ordinary_topic_name_is_legal_and_a_wildcard_one_is_not() [io]
+    test.case("a topic name")
+    test.assert(mqtttopic.is_valid_topic_name("sport/tennis/player1"))
+    test.assert(mqtttopic.is_valid_topic_name("/"))
+    test.assert(mqtttopic.is_valid_topic_name("a"))
+
+    test.case("a PUBLISH topic with a wildcard is a protocol error")
+    test.assert(not mqtttopic.is_valid_topic_name("sport/+"))
+    test.assert(not mqtttopic.is_valid_topic_name("sport/#"))
+
+    test.case("and an empty topic is not a wildcard either")
+    test.assert(not mqtttopic.is_valid_topic_name(""))
+
+@test
+fn test_the_refusal_says_which_byte() [io]
+    // A topic is a thing a person typed into a configuration file, and
+    // "byte 6" is what they can act on.
+    test.case("topic_name_fault")
+    match mqtttopic.topic_name_fault("sport/+")
+        None    => test.fail("a wildcard is not legal in a name")
+        Some(f) =>
+            match f
+                WildcardInName(at) => test.assert(at == 6)
+                _                  => test.fail("the fault names the wildcard")
+
+    test.case("and None for a legal one")
+    match mqtttopic.topic_name_fault("sport/tennis")
+        None    => test.assert(true)
+        Some(_) => test.fail("that is an ordinary topic")
+
+@test
+fn test_a_filter_may_hold_wildcards_where_mqtt_puts_them() [io]
+    test.case("legal filters")
+    test.assert(mqtttopic.is_valid_topic_filter("sport/tennis/#"))
+    test.assert(mqtttopic.is_valid_topic_filter("sport/+/player1"))
+    test.assert(mqtttopic.is_valid_topic_filter("#"))
+    test.assert(mqtttopic.is_valid_topic_filter("+"))
+    test.assert(mqtttopic.is_valid_topic_filter("+/tennis/#"))
+
+@test
+fn test_a_multi_level_wildcard_is_the_last_thing_in_a_filter() [io]
+    test.case("sport/#/x")
+    test.assert(not mqtttopic.is_valid_topic_filter("sport/#/x"))
+    match mqtttopic.topic_filter_fault("sport/#/x")
+        None    => test.fail("# matches the rest, and there is no rest after it")
+        Some(f) =>
+            match f
+                MultiLevelNotLast(at) => test.assert(at == 6)
+                _                     => test.fail("the fault names the rule")
+
+@test
+fn test_a_wildcard_is_a_whole_level_or_an_ordinary_character() [io]
+    // MQTT chose the former, so `sport+` is not a filter at all.
+    test.case("sport+")
+    test.assert(not mqtttopic.is_valid_topic_filter("sport+"))
+    test.assert(not mqtttopic.is_valid_topic_filter("sport/tennis#"))
+    match mqtttopic.topic_filter_fault("sport+")
+        None    => test.fail("a wildcard shares its level with nothing")
+        Some(f) =>
+            match f
+                WildcardNotWholeLevel(_) => test.assert(true)
+                _                        => test.fail("the fault names the rule")
+
+@test
+fn test_the_multi_level_wildcard_matches_its_own_parent() [io]
+    // The first corner every broker gets wrong: `sport/#` matches
+    // `sport`, not only `sport/anything`.
+    test.case("sport/# matches sport")
+    test.assert(mqtttopic.matches("sport/#", "sport"))
+    test.assert(mqtttopic.matches("sport/#", "sport/tennis"))
+    test.assert(mqtttopic.matches("sport/#", "sport/tennis/player1"))
+
+    test.case("but not a sibling")
+    test.assert(not mqtttopic.matches("sport/#", "sporting"))
+
+@test
+fn test_the_single_level_wildcard_matches_exactly_one_level_and_an_empty_one() [io]
+    // The second corner: `+` matches an EMPTY level, so `sport/+/x`
+    // matches `sport//x`.
+    test.case("one level")
+    test.assert(mqtttopic.matches("sport/+/player1", "sport/tennis/player1"))
+    test.assert(not mqtttopic.matches("sport/+", "sport/tennis/player1"))
+
+    test.case("including an empty one")
+    test.assert(mqtttopic.matches("sport/+/x", "sport//x"))
+
+    test.case("and `+` alone matches a single-level topic and nothing deeper")
+    test.assert(mqtttopic.matches("+", "sport"))
+    test.assert(not mqtttopic.matches("+", "sport/tennis"))
+
+@test
+fn test_neither_wildcard_reaches_a_dollar_topic_at_the_first_level() [io]
+    // The third corner, and the rule that keeps `#` from subscribing to
+    // a broker's own statistics by accident.
+    test.case("# does not match \$SYS")
+    test.assert(not mqtttopic.matches("#", "\$SYS/broker/uptime"))
+    test.assert(not mqtttopic.matches("+/broker", "\$SYS/broker"))
+
+    test.case("but a filter that names it does")
+    test.assert(mqtttopic.matches("\$SYS/#", "\$SYS/broker/uptime"))
+    test.assert(mqtttopic.matches("\$SYS/+/uptime", "\$SYS/broker/uptime"))
+
+    test.case("is_dollar_topic")
+    test.assert(mqtttopic.is_dollar_topic("\$SYS/broker"))
+    test.assert(not mqtttopic.is_dollar_topic("sport/\$SYS"))
+
+@test
+fn test_an_exact_filter_matches_exactly() [io]
+    test.case("no wildcards at all")
+    test.assert(mqtttopic.matches("sport/tennis", "sport/tennis"))
+    test.assert(not mqtttopic.matches("sport/tennis", "sport/tennis/player1"))
+    test.assert(not mqtttopic.matches("sport/tennis/player1", "sport/tennis"))
+
+@test
+fn test_an_illegal_argument_matches_nothing() [io]
+    // A `Bool` and not a `Result`, because a subscription index calls
+    // this once per subscription per message and both arguments were
+    // validated when they arrived.
+    test.case("an invalid filter matches nothing")
+    test.assert(not mqtttopic.matches("sport/#/x", "sport/tennis"))
+
+    test.case("and an invalid name is delivered nowhere")
+    test.assert(not mqtttopic.matches("#", "sport/+"))
+
+@test
+fn test_a_topic_knows_how_deep_it_is() [io]
+    // For a subscription index that buckets by depth before it matches,
+    // which is the cheapest thing a broker can do to avoid calling
+    // `matches` at all.
+    test.case("level_count")
+    test.assert(mqtttopic.level_count("a") == 1)
+    test.assert(mqtttopic.level_count("a/b") == 2)
+    test.assert(mqtttopic.level_count("/") == 2)
+    test.assert(mqtttopic.level_count("") == 0)
+
+@test
+fn test_a_shared_subscription_splits_into_a_group_and_a_filter() [io]
+    // A broker matches on the second half and load-balances on the
+    // first, and one that passed the whole string to `matches` would
+    // deliver nothing.
+    test.case("is_shared_filter")
+    test.assert(mqtttopic.is_shared_filter("\$share/g1/sport/#"))
+    test.assert(not mqtttopic.is_shared_filter("sport/#"))
+
+    test.case("share_group")
+    match mqtttopic.share_group("\$share/g1/sport/#")
+        Some(g) => test.assert(g == "g1")
+        None    => test.fail("that is a shared subscription")
+
+    test.case("share_filter")
+    match mqtttopic.share_filter("\$share/g1/sport/#")
+        Some(f) => test.assert(f == "sport/#")
+        None    => test.fail("that is a shared subscription")
+
+    test.case("and neither for a filter that is not one")
+    match mqtttopic.share_group("sport/#")
+        None    => test.assert(true)
+        Some(_) => test.fail("that is an ordinary filter")
+
+@test
+fn test_a_share_group_may_not_be_empty_or_hold_a_wildcard() [io]
+    test.case("an empty group")
+    match mqtttopic.topic_filter_fault("\$share//sport")
+        None    => test.fail("MQTT 5.0 § 4.8.2 requires a group name")
+        Some(f) =>
+            match f
+                EmptyShareGroup => test.assert(true)
+                _               => test.fail("the fault names the group")
+
+    test.case("a wildcard in the group")
+    match mqtttopic.topic_filter_fault("\$share/+/sport")
+        None    => test.fail("a group name has no wildcards in it")
+        Some(f) =>
+            match f
+                WildcardInShareGroup(_) => test.assert(true)
+                _                       => test.fail("the fault names the group")
+
+@test
+fn test_a_topic_too_long_for_its_length_prefix_is_refused() [io]
+    test.case("the bound is the two-byte prefix's")
+    // 65,536 bytes of `a`, which is one past what the prefix holds.
+    let long = str.repeat("a", 65536)
+    test.assert(not mqtttopic.is_valid_topic_name(long))
+    match mqtttopic.topic_name_fault(long)
+        None    => test.fail("65,536 bytes is past the prefix")
+        Some(f) =>
+            match f
+                TopicTooLong(n) => test.assert(n == 65536)
+                _               => test.fail("the fault names the length")

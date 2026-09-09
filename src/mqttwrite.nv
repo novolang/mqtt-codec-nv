@@ -1,0 +1,141 @@
+// mqttwrite.nv — MQTT packets as bytes.
+//
+// Every body here is a `todo()`; the signatures are the design.
+//
+// AN ENCODER RETURNS BYTES.  It does not take a writer and it does not
+// send: a library does not decide for the program that embeds it that
+// something goes out (`docs/publishing.md` § Design).
+//
+// AN ENCODER REFUSES WHAT A READER WOULD REFUSE.  A QoS 0 PUBLISH with
+// a packet identifier, a topic with a wildcard in it, a packet
+// identifier of 0, a 5.0 property on a 3.1.1 connection: every one of
+// them is a `MqttEncodeError` here rather than a paragraph in the
+// README, because a rule that is only written down produces the illegal
+// packet and then a bug report from a broker that closed the connection
+// without saying why.
+//
+// THE VERSION IS AN ARGUMENT TO EVERY CALL
+//
+// Not a field on a builder and not a package-level setting.  A broker
+// answers 3.1.1 clients and 5.0 clients on the same port, and the
+// version belongs to the CONNECTION rather than to the process — so it
+// travels with the call, and `FieldNotInVersion` is what a 5.0 field on
+// a 3.1.1 connection gets.
+
+use mqtterr
+
+// encode is a whole packet as its wire bytes: the fixed header, the
+// remaining length, and the body.
+//
+// The one function a caller needs.  `encoded_len` is the same
+// arithmetic without the bytes, for a caller sizing a buffer first.
+//
+// ```novo
+// use mqttwrite
+// use mqttpkt
+//
+// fn main() [io]
+//     match mqttwrite.encode(PingReqPacket, Mqtt311)
+//         Ok(bytes) => println("${list.len(bytes)}")   // 2
+//         Err(e)    => println(e.message())
+// ```
+pub fn encode(p: MqttPacket, v: MqttVersion) -> Result<[u8], MqttEncodeError>
+    todo("mqtt-codec-nv.mqttwrite.encode")
+
+// encoded_len is how many bytes `encode` would return, without
+// returning them.
+//
+// For a caller with a fixed buffer that has to know before it commits —
+// which on a device is every caller — and for one checking a packet
+// against a peer's announced `Maximum Packet Size` before it sends.
+// It runs the same refusals as `encode`, so a length that comes back is
+// a packet that will encode.
+pub fn encoded_len(p: MqttPacket, v: MqttVersion) -> Result<Int, MqttEncodeError>
+    todo("mqtt-codec-nv.mqttwrite.encoded_len")
+
+// encode_body is the packet without its fixed header, for a caller
+// writing the header itself.
+//
+// A proxy that rewrites a PUBLISH's topic and must not re-derive the
+// DUP bit, and a device that streams a large payload behind a header it
+// already wrote, both want this.  The fixed header is
+// `fixed_header_bytes` over this one's length.
+pub fn encode_body(p: MqttPacket, v: MqttVersion) -> Result<[u8], MqttEncodeError>
+    todo("mqtt-codec-nv.mqttwrite.encode_body")
+
+// fixed_header_bytes is a packet's first byte and its remaining-length
+// varint.
+//
+// Takes the body length rather than the body, so a caller streaming a
+// payload it does not hold can still write the header first — which is
+// the only way to publish a message larger than the device's RAM.
+pub fn fixed_header_bytes(p: MqttPacket, body_len: Int) -> Result<[u8], MqttEncodeError>
+    todo("mqtt-codec-nv.mqttwrite.fixed_header_bytes")
+
+// connect is a CONNECT packet, with the fields a client almost always
+// wants and defaults for the rest.
+//
+// `MqttConnect` has nine fields and a client typically sets three, so
+// this is the constructor that keeps a caller from having to write
+// `will: None, username: None, password: None, properties: []` at every
+// call site — and from getting the tenth one wrong when a field is
+// added.
+pub fn connect(version: MqttVersion, client_id: Str, keep_alive: Int,
+               clean_start: Bool) -> Result<MqttConnect, MqttEncodeError>
+    todo("mqtt-codec-nv.mqttwrite.connect")
+
+// publish is a PUBLISH packet, with the packet identifier rule already
+// applied.
+//
+// `packet_id` is ignored at QoS 0 and required above it, so this
+// constructor cannot build the packet a broker would close the
+// connection over.  Refuses a topic with a wildcard in it, which is
+// the mistake that looks like a broadcast and is a protocol error.
+pub fn publish(topic: Str, payload: [u8], qos: MqttQos, retain: Bool,
+               packet_id: ?Int) -> Result<MqttPublish, MqttEncodeError>
+    todo("mqtt-codec-nv.mqttwrite.publish")
+
+// subscribe is a SUBSCRIBE for one filter at one QoS, with MQTT 5.0's
+// subscription options at their defaults.
+//
+// The overwhelmingly common case in one call.  A caller that wants
+// `no_local` or a retain-handling policy builds the `MqttSubscription`
+// itself.
+pub fn subscribe(packet_id: Int, filter: Str,
+                 qos: MqttQos) -> Result<MqttSubscribe, MqttEncodeError>
+    todo("mqtt-codec-nv.mqttwrite.subscribe")
+
+// ack is one of the four acknowledgement packets, at a packet
+// identifier.
+//
+// `MqttAck` is shared by PUBACK, PUBREC, PUBREL and PUBCOMP, so which
+// packet this becomes is decided by the `MqttPacket` variant the caller
+// wraps it in — which is exactly the design decision, and this
+// constructor exists so the shared shape does not read as an accident.
+pub fn ack(packet_id: Int, reason: MqttReasonCode) -> Result<MqttAck, MqttEncodeError>
+    todo("mqtt-codec-nv.mqttwrite.ack")
+
+// disconnect_with is a DISCONNECT carrying a reason, for the version
+// that has one.
+//
+// A 3.1.1 DISCONNECT carries nothing, so this refuses a non-success
+// reason for `Mqtt311` rather than writing a byte the peer would
+// refuse: on 3.1.1 an endpoint that found a protocol error closes the
+// socket, and `mqtterr.disconnect_reason`'s value goes in the log
+// instead of on the wire.
+pub fn disconnect_with(reason: MqttReasonCode,
+                       v: MqttVersion) -> Result<MqttDisconnect, MqttEncodeError>
+    todo("mqtt-codec-nv.mqttwrite.disconnect_with")
+
+// encode_properties is a MQTT 5.0 property section: its length as a
+// varint, then the properties.
+//
+// Exported because a proxy that forwards a packet it did not fully
+// decode still has to write the section back, and because a caller
+// measuring a packet against a `Maximum Packet Size` needs the
+// section's size before it commits.  Refuses a property in a packet
+// MQTT 5.0 does not allow it in, and a repeat of one that may not
+// repeat.
+pub fn encode_properties(props: [MqttProperty], kind: MqttPacketKind,
+                         v: MqttVersion) -> Result<[u8], MqttEncodeError>
+    todo("mqtt-codec-nv.mqttwrite.encode_properties")

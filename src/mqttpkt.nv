@@ -1,0 +1,455 @@
+// mqttpkt.nv — every MQTT control packet as a typed value.
+//
+// Every body here is a `todo()`; the signatures are the design.
+//
+// WHICH VERSION OWNS WHAT
+//
+// The table is in the README and the rule is here: **every type in this
+// module belongs to both versions unless its doc comment says
+// otherwise.**  What 5.0 adds is `properties` on nearly every packet, a
+// reason code on the acknowledgements, and the AUTH packet; what it
+// takes away is nothing.  So the structs carry the 5.0 fields and a
+// 3.1.1 encode refuses a non-empty one — `MqttEncodeError`'s
+// `FieldNotInVersion` — rather than there being two of every struct.
+//
+// TWO STRUCTS FOR TWELVE PACKETS
+//
+// PUBACK, PUBREC, PUBREL and PUBCOMP have identical shapes, and SUBACK
+// and UNSUBACK differ only in 3.1.1's treatment of the reason list.  A
+// struct per packet would have meant six near-identical types and six
+// near-identical decoders, and a caller would still have had to `match`
+// the outer `MqttPacket` to know which one it was holding.  So the
+// shape is shared and the VARIANT is what says which packet it is —
+// which is also what `packet_kind` reads.
+//
+// WHY A REASON CODE IS A STRUCT AROUND AN INT
+//
+// MQTT 5.0 assigns about forty reason codes across nine packets, and
+// which are legal depends on the packet.  Forty variants would have
+// been forty names to collide with, most of them never matched on, and
+// the useful question is almost never "which one" but "is this a
+// failure" — everything from 0x80 up is.  So `MqttReasonCode` is one
+// number, `is_failure` is the predicate, `reason_text` names it for a
+// log, and the constants below are the ones worth spelling.
+
+// MqttPacketKind is which of the fifteen control packets this is.
+//
+// The names are the specification's.  `Auth` is MQTT 5.0's alone;
+// `kind_in_version` is the check, and a 3.1.1 reader that meets one
+// refuses with `PacketNotInVersion`.
+pub enum MqttPacketKind
+    Connect
+    ConnAck
+    Publish
+    PubAck
+    PubRec
+    PubRel
+    PubComp
+    Subscribe
+    SubAck
+    Unsubscribe
+    UnsubAck
+    PingReq
+    PingResp
+    Disconnect
+    // MQTT 5.0 only — extended authentication.
+    Auth
+
+// MqttReasonCode is a one-byte reason, and the question you actually
+// ask of it.
+//
+// 3.1.1's CONNACK return codes 0–5 arrive as this too, so a caller
+// handling both versions has one type rather than two — the numbers
+// differ, and `is_failure` is right for both because 3.1.1's failures
+// are 1–5 and 5.0's are 0x80 and up, which is what `version` is for.
+pub struct MqttReasonCode
+    code: Int
+
+// Success, and the "normal disconnection" and "granted QoS 0" that
+// share its number.
+pub const REASON_SUCCESS = 0x00
+// Granted QoS 1, in a SUBACK.
+pub const REASON_GRANTED_QOS_1 = 0x01
+// Granted QoS 2, in a SUBACK.
+pub const REASON_GRANTED_QOS_2 = 0x02
+// The first failure code.  Everything from here up is a failure, in
+// every 5.0 packet that carries one.
+pub const REASON_UNSPECIFIED_ERROR = 0x80
+// A packet that is well-formed but not what the protocol allows here.
+pub const REASON_PROTOCOL_ERROR = 0x82
+// The topic filter is legal but this broker will not accept it.
+pub const REASON_TOPIC_FILTER_INVALID = 0x8F
+// The topic name is legal but this broker will not accept it.
+pub const REASON_TOPIC_NAME_INVALID = 0x90
+// The packet is larger than this endpoint said it would accept.
+pub const REASON_PACKET_TOO_LARGE = 0x95
+// The broker does not support shared subscriptions.
+pub const REASON_SHARED_SUBSCRIPTIONS_NOT_SUPPORTED = 0x9E
+
+// MqttPropertyKind is the wire shape a 5.0 property's value has.
+//
+// The identifier decides the shape, so a decoder that knows the
+// identifier knows how many bytes to read — which is what makes a
+// property section skippable by a 3.1.1-only proxy that has to forward
+// one it does not understand.
+pub enum MqttPropertyKind
+    KindByte
+    KindTwoByte
+    KindFourByte
+    KindVarInt
+    KindBinary
+    KindText
+    KindPair
+
+// MqttPropertyValue is a 5.0 property's value.
+//
+// MQTT 5.0 only.  A 3.1.1 packet's `properties` list is always empty,
+// and an encode that finds one non-empty refuses.
+pub enum MqttPropertyValue
+    PropByte(v: Int)
+    PropTwoByte(v: Int)
+    PropFourByte(v: Int)
+    PropVarInt(v: Int)
+    PropBinary(v: [u8])
+    PropText(v: Str)
+    // A user property: a name and a value, which is the only property
+    // that may repeat and the only one MQTT assigns no meaning to.
+    PropPair(name: Str, value: Str)
+
+// MqttProperty is one 5.0 property: its identifier and its value.
+//
+// MQTT 5.0 only.  The identifier is a number rather than an enum for
+// the same reason `MqttReasonCode` is: there are forty-odd of them,
+// they are mostly never matched on individually, and `property_kind`
+// is the question a decoder actually asks.
+pub struct MqttProperty
+    id: Int
+    value: MqttPropertyValue
+
+// The `Payload Format Indicator` property identifier.
+pub const PROP_PAYLOAD_FORMAT_INDICATOR = 0x01
+// The `Message Expiry Interval` property identifier.
+pub const PROP_MESSAGE_EXPIRY_INTERVAL = 0x02
+// The `Content Type` property identifier.
+pub const PROP_CONTENT_TYPE = 0x03
+// The `Response Topic` property identifier — MQTT 5.0's request /
+// response pattern.
+pub const PROP_RESPONSE_TOPIC = 0x08
+// The `Correlation Data` property identifier.
+pub const PROP_CORRELATION_DATA = 0x09
+// The `Subscription Identifier` property identifier.
+pub const PROP_SUBSCRIPTION_IDENTIFIER = 0x0B
+// The `Session Expiry Interval` property identifier.
+pub const PROP_SESSION_EXPIRY_INTERVAL = 0x11
+// The `Assigned Client Identifier` property identifier.
+pub const PROP_ASSIGNED_CLIENT_IDENTIFIER = 0x12
+// The `Server Keep Alive` property identifier.
+pub const PROP_SERVER_KEEP_ALIVE = 0x13
+// The `Receive Maximum` property identifier — flow control.
+pub const PROP_RECEIVE_MAXIMUM = 0x21
+// The `Topic Alias Maximum` property identifier.
+pub const PROP_TOPIC_ALIAS_MAXIMUM = 0x22
+// The `Topic Alias` property identifier.
+pub const PROP_TOPIC_ALIAS = 0x23
+// The `Maximum Packet Size` property identifier.
+pub const PROP_MAXIMUM_PACKET_SIZE = 0x27
+// The `User Property` identifier — the only repeatable one.
+pub const PROP_USER_PROPERTY = 0x26
+
+// MqttWill is the message a broker publishes when a client goes away
+// without saying goodbye.
+//
+// `properties` is MQTT 5.0's; in 3.1.1 it is empty.
+pub struct MqttWill
+    topic: Str
+    payload: [u8]
+    qos: MqttQos
+    retain: Bool
+    // MQTT 5.0 only — the will's own properties, which include the
+    // delay before the broker publishes it.
+    properties: [MqttProperty]
+
+// MqttConnect is the first packet on every connection.
+//
+// `clean_start` is 3.1.1's `Clean Session` bit under 5.0's name: the
+// bit is the same bit and the two specifications describe it
+// differently, so one field carries it and the README says which
+// meaning applies to which version.
+pub struct MqttConnect
+    version: MqttVersion
+    client_id: Str
+    clean_start: Bool
+    // Seconds; 0 means the broker will not disconnect for inactivity.
+    keep_alive: Int
+    username: ?Str
+    // Bytes rather than a `Str`: 3.1.1 says the password is binary
+    // data, and a client whose password is not valid UTF-8 is
+    // perfectly legal.
+    password: ?[u8]
+    will: ?MqttWill
+    // MQTT 5.0 only.
+    properties: [MqttProperty]
+
+// MqttConnAck is the broker's answer to a CONNECT.
+pub struct MqttConnAck
+    // Whether the broker resumed a session it already had.  Always
+    // false when the client asked for a clean start.
+    session_present: Bool
+    // 3.1.1's return code (0–5) or 5.0's reason code, in one field.
+    reason: MqttReasonCode
+    // MQTT 5.0 only.  This is where a broker says its `Receive
+    // Maximum`, its `Maximum Packet Size` and the client identifier it
+    // assigned.
+    properties: [MqttProperty]
+
+// MqttPublish is an application message.
+//
+// `packet_id` is `None` at QoS 0 and `Some` otherwise, which is the
+// protocol's rule made unrepresentable-otherwise rather than checked:
+// a QoS 0 PUBLISH with an identifier and a QoS 1 without one are both
+// `MqttEncodeError`s.
+pub struct MqttPublish
+    topic: Str
+    packet_id: ?Int
+    qos: MqttQos
+    // The broker keeps this as the topic's last known good value and
+    // sends it to new subscribers.
+    retain: Bool
+    // A redelivery of a message the sender is not sure arrived.  Always
+    // false at QoS 0.
+    dup: Bool
+    payload: [u8]
+    // MQTT 5.0 only.
+    properties: [MqttProperty]
+
+// MqttAck is the shape PUBACK, PUBREC, PUBREL and PUBCOMP all have.
+//
+// One struct for four packets, because the four are identical on the
+// wire and the VARIANT of `MqttPacket` is what says which one this is.
+// Four near-identical structs would have meant four near-identical
+// decoders and no more information for a caller.
+pub struct MqttAck
+    packet_id: Int
+    // MQTT 5.0 only — 3.1.1's acknowledgements carry no reason at all,
+    // and a decode of a 3.1.1 packet fills this with `REASON_SUCCESS`.
+    reason: MqttReasonCode
+    // MQTT 5.0 only.
+    properties: [MqttProperty]
+
+// MqttSubscription is one filter and the options it was subscribed
+// with.
+//
+// The last three fields are MQTT 5.0's subscription options; in 3.1.1
+// the byte carries only the QoS and the three are false, false, 0.
+pub struct MqttSubscription
+    filter: Str
+    qos: MqttQos
+    // MQTT 5.0 only — do not send this client its own publications.
+    no_local: Bool
+    // MQTT 5.0 only — forward the retain flag as the publisher set it.
+    retain_as_published: Bool
+    // MQTT 5.0 only — 0 send retained at subscribe, 1 send only if the
+    // subscription is new, 2 never.
+    retain_handling: Int
+
+// MqttSubscribe asks the broker for one or more filters.
+//
+// The list may not be empty: MQTT calls a SUBSCRIBE with no
+// subscriptions a protocol error, and `MqttEncodeError.EmptySubscription`
+// is that rule on the way out.
+pub struct MqttSubscribe
+    packet_id: Int
+    subscriptions: [MqttSubscription]
+    // MQTT 5.0 only.
+    properties: [MqttProperty]
+
+// MqttSubAck answers a SUBSCRIBE with one reason per subscription, in
+// the order they were asked for.
+//
+// The order is the whole protocol here: there is no filter in a SUBACK,
+// only a list of results, and a client that did not keep its request
+// cannot tell which filter was refused.
+pub struct MqttSubAck
+    packet_id: Int
+    reasons: [MqttReasonCode]
+    // MQTT 5.0 only.
+    properties: [MqttProperty]
+
+// MqttUnsubscribe removes one or more filters.
+pub struct MqttUnsubscribe
+    packet_id: Int
+    filters: [Str]
+    // MQTT 5.0 only.
+    properties: [MqttProperty]
+
+// MqttUnsubAck answers an UNSUBSCRIBE.
+//
+// `reasons` is MQTT 5.0's: a 3.1.1 UNSUBACK carries a packet
+// identifier and nothing else, so a decode of one leaves the list
+// empty rather than inventing successes.
+pub struct MqttUnsubAck
+    packet_id: Int
+    // MQTT 5.0 only.  Empty for a 3.1.1 packet.
+    reasons: [MqttReasonCode]
+    // MQTT 5.0 only.
+    properties: [MqttProperty]
+
+// MqttDisconnect ends a connection deliberately.
+//
+// In 3.1.1 it is two bytes and carries nothing; in 5.0 it carries a
+// reason and properties, and — the change that matters — a BROKER may
+// send one, which 3.1.1 does not allow.
+pub struct MqttDisconnect
+    // MQTT 5.0 only; `REASON_SUCCESS` for a 3.1.1 packet.
+    reason: MqttReasonCode
+    // MQTT 5.0 only.
+    properties: [MqttProperty]
+
+// MqttAuth carries an extended authentication exchange.
+//
+// MQTT 5.0 ONLY.  A 3.1.1 reader that meets one refuses with
+// `PacketNotInVersion`, and an encode for 3.1.1 refuses to write one.
+pub struct MqttAuth
+    reason: MqttReasonCode
+    properties: [MqttProperty]
+
+// MqttPacket is one MQTT control packet.
+//
+// PINGREQ and PINGRESP carry no payload at all — two bytes each — so
+// they are variants with nothing attached rather than variants wrapping
+// an empty struct.
+pub enum MqttPacket
+    ConnectPacket(p: MqttConnect)
+    ConnAckPacket(p: MqttConnAck)
+    PublishPacket(p: MqttPublish)
+    PubAckPacket(p: MqttAck)
+    PubRecPacket(p: MqttAck)
+    PubRelPacket(p: MqttAck)
+    PubCompPacket(p: MqttAck)
+    SubscribePacket(p: MqttSubscribe)
+    SubAckPacket(p: MqttSubAck)
+    UnsubscribePacket(p: MqttUnsubscribe)
+    UnsubAckPacket(p: MqttUnsubAck)
+    PingReqPacket
+    PingRespPacket
+    DisconnectPacket(p: MqttDisconnect)
+    // MQTT 5.0 only.
+    AuthPacket(p: MqttAuth)
+
+// kind_byte is the four-bit packet type a kind goes in the high nibble
+// of the fixed header's first byte as.
+pub fn kind_byte(k: MqttPacketKind) -> Int
+    todo("mqtt-codec-nv.mqttpkt.kind_byte")
+
+// kind_of reads a four-bit packet type.
+//
+// `None` for 0 and 15, which MQTT reserves, and for anything outside
+// `0 ..= 15`.
+pub fn kind_of(n: Int) -> ?MqttPacketKind
+    todo("mqtt-codec-nv.mqttpkt.kind_of")
+
+// packet_kind is which kind a packet is.
+//
+// The reason the four acknowledgement packets can share `MqttAck`: the
+// variant carries the identity, so a caller reads it from here rather
+// than from a field the four structs would each have had to carry and
+// could each have got wrong.
+pub fn packet_kind(p: MqttPacket) -> MqttPacketKind
+    todo("mqtt-codec-nv.mqttpkt.packet_kind")
+
+// kind_in_version says whether a packet kind exists in a version.
+//
+// AUTH is MQTT 5.0's alone, and everything else is in both.  The check
+// a reader makes before it decodes and an encoder makes before it
+// writes, so that a 3.1.1 connection cannot be handed a packet its peer
+// has no parser for.
+//
+// ```novo
+// use mqttpkt
+//
+// fn main() [io]
+//     println("${mqttpkt.kind_in_version(Auth, Mqtt50)}")    // true
+//     println("${mqttpkt.kind_in_version(Auth, Mqtt311)}")   // false
+// ```
+pub fn kind_in_version(k: MqttPacketKind, v: MqttVersion) -> Bool
+    todo("mqtt-codec-nv.mqttpkt.kind_in_version")
+
+// needs_packet_id says whether a packet of this kind and QoS carries a
+// packet identifier.
+//
+// The rule that decides a PUBLISH's shape: QoS 0 has none, QoS 1 and 2
+// have one, and every acknowledgement and subscription packet has one
+// whatever the QoS.  `qos` is ignored for the kinds where it does not
+// apply.
+pub fn needs_packet_id(k: MqttPacketKind, q: MqttQos) -> Bool
+    todo("mqtt-codec-nv.mqttpkt.needs_packet_id")
+
+// fixed_header_flags is the low nibble of a packet's first byte.
+//
+// Fixed at 0 for most kinds, 2 for PUBREL, SUBSCRIBE and UNSUBSCRIBE —
+// a constant the specification requires and a reader must refuse a
+// packet that gets wrong — and computed from `dup`, `qos` and `retain`
+// for PUBLISH.  A caller building a fixed header by hand needs it; a
+// reader checking one needs it more.
+pub fn fixed_header_flags(p: MqttPacket) -> Int
+    todo("mqtt-codec-nv.mqttpkt.fixed_header_flags")
+
+// is_failure says whether a reason code means the request did not
+// succeed, in this version.
+//
+// The question a caller almost always asks instead of "which reason".
+// Version-dependent because 3.1.1's CONNACK failures are 1–5 and 5.0's
+// are 0x80 and up, and a predicate that assumed one would be wrong half
+// the time on a broker that serves both.
+pub fn is_failure(r: MqttReasonCode, v: MqttVersion) -> Bool
+    todo("mqtt-codec-nv.mqttpkt.is_failure")
+
+// reason_text names a reason code, for a caller that logs.
+//
+// The MQTT 5.0 name, or the 3.1.1 CONNACK return-code name when the
+// version says so, or an empty string for a number neither assigns.
+pub fn reason_text(r: MqttReasonCode, v: MqttVersion) -> Str
+    todo("mqtt-codec-nv.mqttpkt.reason_text")
+
+// property_kind is the wire shape a property identifier's value has.
+//
+// `None` for an identifier MQTT 5.0 does not assign.  This is what
+// makes a property section skippable: a decoder that meets a property
+// it does not care about still knows how many bytes it occupies.
+pub fn property_kind(id: Int) -> ?MqttPropertyKind
+    todo("mqtt-codec-nv.mqttpkt.property_kind")
+
+// property_allowed_in says whether a property identifier may appear in
+// a packet of this kind.
+//
+// MQTT 5.0 § 2.2.2 gives every property a list of packets it belongs
+// to, and a property in the wrong packet is a protocol error rather
+// than something to ignore.  A table rather than prose, so a reader can
+// enforce it.
+pub fn property_allowed_in(id: Int, k: MqttPacketKind) -> Bool
+    todo("mqtt-codec-nv.mqttpkt.property_allowed_in")
+
+// property_repeatable says whether a property identifier may appear
+// more than once in one packet.
+//
+// True for `User Property` and `Subscription Identifier`, and false for
+// every other one — a repeat of any of those is a protocol error, which
+// is `MqttDecodeError.DuplicateProperty`.
+pub fn property_repeatable(id: Int) -> Bool
+    todo("mqtt-codec-nv.mqttpkt.property_repeatable")
+
+// find_property is the first property with this identifier, or `None`.
+//
+// A search rather than a map, for the reason http-codec-nv's header
+// lookup is a search: a property section is a handful of entries and a
+// list keeps the order the peer sent, which a proxy forwarding one has
+// to preserve.
+pub fn find_property(props: [MqttProperty], id: Int) -> ?MqttProperty
+    todo("mqtt-codec-nv.mqttpkt.find_property")
+
+// user_properties is every `User Property` pair, in order.
+//
+// The one property that is meant to repeat, and the one an application
+// rather than the protocol reads, so it gets its own accessor.
+pub fn user_properties(props: [MqttProperty]) -> [MqttProperty]
+    todo("mqtt-codec-nv.mqttpkt.user_properties")

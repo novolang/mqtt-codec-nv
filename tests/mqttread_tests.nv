@@ -1,0 +1,322 @@
+// tests/mqttread_tests.nv — the API tests for the reader and the
+// writer, written against the signatures.
+//
+// They COMPILE today and they FAIL at run with `not implemented`.
+//
+// `test_drain_over_a_buffer_costs_nothing` is the one the package's
+// `core` claim rests on, and the compiler decides it before the run
+// starts: had `drain` spent an effect instead of binding one, this file
+// would not compile.
+
+use std.test
+use mqttread
+use mqttwrite
+use mqttpkt
+use mqtterr
+
+// A PINGREQ: packet type 12 in the high nibble, remaining length 0.
+// The smallest MQTT packet there is.
+fn a_pingreq() -> [u8]
+    [0xC0 as u8, 0x00 as u8]
+
+fn a_reader() -> MqttReader
+    mqttread.reader(Mqtt50, mqttread.default_limits())
+
+fn success() -> MqttReasonCode
+    MqttReasonCode { code: mqttpkt.REASON_SUCCESS }
+
+@test
+fn test_a_fresh_reader_holds_nothing_and_knows_its_version() [io]
+    test.case("a new reader")
+    let r = a_reader()
+    test.assert(mqttread.pending_len(r) == 0)
+    test.assert(mqttread.offset(r) == 0)
+    match mqttread.version_of(r)
+        Mqtt50  => test.assert(true)
+        Mqtt311 => test.fail("this one was made at 5.0")
+
+@test
+fn test_a_scan_of_a_whole_packet_gives_its_length() [io]
+    test.case("a PINGREQ")
+    match mqttread.scan(a_pingreq())
+        Complete(n)     => test.assert(n == 2)
+        NeedMore        => test.fail("two bytes are the whole of a PINGREQ")
+        BadFirstByte(_) => test.fail("12 is PINGREQ")
+
+    test.case("a prefix asks for more")
+    match mqttread.scan([0xC0 as u8])
+        NeedMore        => test.assert(true)
+        Complete(_)     => test.fail("the remaining length has not arrived")
+        BadFirstByte(_) => test.fail("12 is a legal packet type")
+
+    test.case("and a reserved packet type has no resynchronising")
+    // Type 0 in the high nibble.  MQTT has no framing outside the
+    // packets themselves, so a caller that meets this closes.
+    match mqttread.scan([0x00 as u8, 0x00 as u8])
+        BadFirstByte(b) => test.assert(b == 0x00)
+        _               => test.fail("MQTT reserves packet type 0")
+
+@test
+fn test_a_prefix_is_not_a_packet_and_not_an_error() [io]
+    test.case("one byte")
+    match mqttread.feed(a_reader(), [0xC0 as u8])
+        Err(_)   => test.fail("an incomplete packet is not malformed")
+        Ok(step) =>
+            match step.packet
+                None    => test.assert(true)
+                Some(_) => test.fail("the remaining length has not arrived")
+
+@test
+fn test_a_whole_packet_comes_straight_back_out() [io]
+    test.case("feed a PINGREQ")
+    let step = mqttread.feed(a_reader(), a_pingreq())!
+    match step.packet
+        None    => test.fail("two bytes are a whole PINGREQ")
+        Some(p) =>
+            match mqttpkt.packet_kind(p)
+                PingReq => test.assert(true)
+                _       => test.fail("0xC0 is a PINGREQ")
+
+@test
+fn test_one_feed_drains_one_packet_and_take_gets_the_rest() [io]
+    test.case("two packets in one feed")
+    let two = list.append(a_pingreq(), a_pingreq())
+    let first = mqttread.feed(a_reader(), two)!
+    match first.packet
+        None    => test.fail("the first packet is whole")
+        Some(_) => test.assert(true)
+    test.assert(mqttread.pending_len(first.reader) == 2)
+
+    test.case("take gets the other")
+    let second = mqttread.take(first.reader)!
+    match second.packet
+        None    => test.fail("the second packet was buffered")
+        Some(_) => test.assert(true)
+
+@test
+fn test_a_packet_fed_one_byte_at_a_time_arrives_on_the_last() [io]
+    // The shape an interrupt handler has: a byte, not a slice, and
+    // nothing to allocate to pass it.  MQTT over a serial link to a
+    // cellular module is the case that needs it.
+    test.case("feed_byte")
+    var r = a_reader()
+    let bytes = a_pingreq()
+    var seen = 0
+    for i in 0..2
+        let step = mqttread.feed_byte(r, bytes[i] as Int)!
+        r = step.reader
+        match step.packet
+            None    => test.assert(true)
+            Some(_) =>
+                seen = seen + 1
+    test.assert(seen == 1)
+
+@test
+fn test_a_broker_learns_the_version_from_the_connect_it_just_read() [io]
+    // The one seam where a broker's two-version support lives.  A codec
+    // that had taken the version as a build flag could not have served
+    // a broker at all.
+    test.case("protocol_level_of, before anything is decoded")
+    // A CONNECT whose variable header begins `MQTT` then the level.
+    let head = [0x10 as u8, 0x0A as u8,
+                0x00 as u8, 0x04 as u8,
+                0x4D as u8, 0x51 as u8, 0x54 as u8, 0x54 as u8,
+                0x05 as u8]
+    match mqttread.protocol_level_of(head)
+        Some(l) => test.assert(l == 5)
+        None    => test.fail("the level byte is there")
+
+    test.case("with_version keeps whatever is buffered")
+    let step = mqttread.feed(mqttread.reader(Mqtt311, mqttread.default_limits()),
+                             [0xC0 as u8])!
+    let moved = mqttread.with_version(step.reader, Mqtt50)
+    test.assert(mqttread.pending_len(moved) == 1)
+    match mqttread.version_of(moved)
+        Mqtt50  => test.assert(true)
+        Mqtt311 => test.fail("with_version changed it")
+
+@test
+fn test_a_packet_past_the_limit_is_refused() [io]
+    test.case("max_packet")
+    let tiny = MqttLimits { max_packet: 1, max_properties: 4 }
+    match mqttread.feed(mqttread.reader(Mqtt50, tiny), a_pingreq())
+        Ok(_)  => test.fail("two bytes is past a cap of one")
+        Err(e) =>
+            match e
+                PacketTooLarge(_, cap) => test.assert(cap == 1)
+                _                      => test.fail("the refusal names the cap")
+
+@test
+fn test_a_device_announces_a_smaller_maximum_than_a_broker_assumes() [io]
+    // Which is exactly why MQTT 5.0 has a `Maximum Packet Size`
+    // property: a device that cannot hold a 256 KiB retained message
+    // has to say so before one is sent to it.
+    test.case("default_limits and embedded_limits")
+    let big = mqttread.default_limits()
+    let small = mqttread.embedded_limits()
+    test.assert(small.max_packet < big.max_packet)
+    test.assert(small.max_properties < big.max_properties)
+
+@test
+fn test_a_refusal_says_where_and_what_to_disconnect_with() [io]
+    test.case("offset_of")
+    test.assert(mqtterr.offset_of(BadQosValue(3, 12)) == 12)
+
+    test.case("and -1 where there is no byte to name")
+    test.assert(mqtterr.offset_of(PacketNotInVersion(Auth, Mqtt311)) == -1)
+
+    test.case("disconnect_reason chooses the code once, here")
+    let r = mqtterr.disconnect_reason(BadFixedHeaderFlags(PubRel, 0))
+    test.assert(r.code == mqttpkt.REASON_PROTOCOL_ERROR)
+
+@test
+fn test_decode_reads_a_packet_a_caller_already_holds() [io]
+    // The pair to `scan`, for a test harness, a capture reader and a
+    // fuzzer, none of which want the state machine.
+    test.case("decode")
+    match mqttread.decode(a_pingreq(), Mqtt311, mqttread.default_limits())
+        Err(_) => test.fail("that is a well-formed PINGREQ")
+        Ok(p)  =>
+            match mqttpkt.packet_kind(p)
+                PingReq => test.assert(true)
+                _       => test.fail("0xC0 is a PINGREQ")
+
+@test
+fn test_a_packet_encodes_to_the_bytes_the_specification_prints() [io]
+    test.case("a PINGREQ is two bytes")
+    match mqttwrite.encode(PingReqPacket, Mqtt311)
+        Err(_)    => test.fail("a PINGREQ is legal in both versions")
+        Ok(bytes) =>
+            test.assert(list.len(bytes) == 2)
+            test.assert(bytes[0] as Int == 0xC0)
+            test.assert(bytes[1] as Int == 0x00)
+
+    test.case("and encoded_len is the same arithmetic without the bytes")
+    match mqttwrite.encoded_len(PingReqPacket, Mqtt311)
+        Ok(n)  => test.assert(n == 2)
+        Err(_) => test.fail("a PINGREQ is legal in both versions")
+
+@test
+fn test_a_5_0_field_on_a_3_1_1_connection_is_refused() [io]
+    // The version is an argument to every call, not a field on a
+    // builder, because a broker answers both on the same port.
+    test.case("an AUTH packet on 3.1.1")
+    let auth = MqttAuth { reason: success(), properties: [] }
+    match mqttwrite.encode(AuthPacket(auth), Mqtt311)
+        Ok(_)  => test.fail("3.1.1 has no AUTH packet")
+        Err(e) =>
+            match e
+                FieldNotInVersion(_, _) => test.assert(true)
+                _                       => test.fail("the refusal names the field")
+
+@test
+fn test_the_constructors_apply_the_packet_identifier_rule() [io]
+    // So a constructor cannot build the packet a broker would close the
+    // connection over.
+    test.case("QoS 1 without an identifier")
+    match mqttwrite.publish("sport", [], AtLeastOnce, false, None)
+        Ok(_)  => test.fail("QoS 1 needs a packet identifier")
+        Err(e) =>
+            match e
+                PacketIdRequired(_) => test.assert(true)
+                _                   => test.fail("the refusal names the rule")
+
+    test.case("and a wildcard in a PUBLISH topic")
+    match mqttwrite.publish("sport/#", [], AtMostOnce, false, None)
+        Ok(_)  => test.fail("a wildcard in a PUBLISH is a protocol error")
+        Err(_) => test.assert(true)
+
+    test.case("an ordinary QoS 0 publish is fine")
+    match mqttwrite.publish("sport", [0x01 as u8], AtMostOnce, false, None)
+        Ok(p)  => test.assert(p.topic == "sport")
+        Err(_) => test.fail("that is the commonest packet in MQTT")
+
+@test
+fn test_the_convenience_constructors_default_what_a_caller_rarely_sets() [io]
+    test.case("connect")
+    match mqttwrite.connect(Mqtt50, "device-1", 60, true)
+        Ok(c)  =>
+            test.assert(c.client_id == "device-1")
+            test.assert(c.keep_alive == 60)
+        Err(_) => test.fail("that is an ordinary CONNECT")
+
+    test.case("subscribe")
+    match mqttwrite.subscribe(1, "sport/#", AtLeastOnce)
+        Ok(s)  => test.assert(list.len(s.subscriptions) == 1)
+        Err(_) => test.fail("one filter at QoS 1 is ordinary")
+
+    test.case("and an empty subscription list is a protocol error")
+    let empty = MqttSubscribe { packet_id: 1, subscriptions: [], properties: [] }
+    match mqttwrite.encode(SubscribePacket(empty), Mqtt311)
+        Ok(_)  => test.fail("MQTT calls that a protocol error")
+        Err(_) => test.assert(true)
+
+@test
+fn test_an_ack_is_one_constructor_for_four_packets() [io]
+    test.case("ack")
+    match mqttwrite.ack(42, success())
+        Ok(a)  => test.assert(a.packet_id == 42)
+        Err(_) => test.fail("42 is a legal packet identifier")
+
+    test.case("and 0 is not a packet identifier")
+    match mqttwrite.ack(0, success())
+        Ok(_)  => test.fail("0 is the value that means there is none")
+        Err(_) => test.assert(true)
+
+@test
+fn test_a_3_1_1_disconnect_carries_no_reason() [io]
+    // On 3.1.1 an endpoint that found a protocol error closes the
+    // socket, and the reason goes in the log instead of on the wire.
+    test.case("a reason on 3.1.1")
+    match mqttwrite.disconnect_with(MqttReasonCode { code: mqttpkt.REASON_PROTOCOL_ERROR }, Mqtt311)
+        Ok(_)  => test.fail("3.1.1's DISCONNECT is two bytes and carries nothing")
+        Err(_) => test.assert(true)
+
+    test.case("and on 5.0 it does")
+    match mqttwrite.disconnect_with(MqttReasonCode { code: mqttpkt.REASON_PROTOCOL_ERROR }, Mqtt50)
+        Ok(d)  => test.assert(d.reason.code == mqttpkt.REASON_PROTOCOL_ERROR)
+        Err(_) => test.fail("5.0's DISCONNECT carries a reason")
+
+@test
+fn test_the_header_can_be_written_before_the_body_exists() [io]
+    // The only way to publish a message larger than the device's RAM.
+    test.case("fixed_header_bytes over a length")
+    match mqttwrite.fixed_header_bytes(PingReqPacket, 0)
+        Ok(bytes) => test.assert(list.len(bytes) == 2)
+        Err(_)    => test.fail("a PINGREQ's header is its whole packet")
+
+    test.case("encode_body, for a proxy that writes its own header")
+    match mqttwrite.encode_body(PingReqPacket, Mqtt311)
+        Ok(bytes) => test.assert(list.len(bytes) == 0)
+        Err(_)    => test.fail("a PINGREQ has no body")
+
+@test
+fn test_a_property_section_can_be_written_on_its_own() [io]
+    test.case("encode_properties")
+    let props = [MqttProperty {
+        id: mqttpkt.PROP_CONTENT_TYPE, value: PropText("text/plain") }]
+    match mqttwrite.encode_properties(props, Publish, Mqtt50)
+        Ok(bytes) => test.assert(list.len(bytes) > 1)
+        Err(_)    => test.fail("a content type belongs in a PUBLISH")
+
+    test.case("and 3.1.1 has no property section at all")
+    match mqttwrite.encode_properties(props, Publish, Mqtt311)
+        Ok(_)  => test.fail("3.1.1 has no properties")
+        Err(_) => test.assert(true)
+
+@test
+fn test_drain_over_a_buffer_costs_nothing() [io]
+    // THE CLAIM THIS PACKAGE'S `core` LAYER RESTS ON, and the compiler
+    // has already decided it by the time this runs.  `drain<S: Read[e]>`
+    // binds the standard library's `Read` effect parameter;
+    // `impl Read[] for Buffer` supplies nothing; so this function's row
+    // is `[io]` for the `println` in `test.fail` alone.  Had `drain`
+    // spent an effect instead — `[io, net]`, say, because "it reads a
+    // socket" — this file would not compile, and that refusal is the
+    // assertion.
+    test.case("drain over an in-memory Buffer")
+    let src = Buffer.from_str("")
+    match mqttread.drain(a_reader(), src)
+        Ok(d)  => test.assert(list.len(d.packets) == 0)
+        Err(_) => test.fail("an empty source produces no packets and no fault")
+    src.drop()

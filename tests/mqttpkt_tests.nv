@@ -1,0 +1,199 @@
+// tests/mqttpkt_tests.nv — the API tests for the packet types and the
+// version rules, written against the signatures.
+//
+// They COMPILE today and they FAIL at run with `not implemented`.
+//
+// What the compiler has already decided by the time these run is the
+// interesting half: that four acknowledgement packets share one struct
+// and are told apart by the variant, and that a 3.1.1 packet and a 5.0
+// packet are the same types with a version argument rather than two
+// parallel sets.
+
+use std.test
+use mqttpkt
+
+fn success() -> MqttReasonCode
+    MqttReasonCode { code: mqttpkt.REASON_SUCCESS }
+
+@test
+fn test_the_reason_codes_worth_naming_are_the_specification_s() [io]
+    // Real today: the constants are the one part of an interface that
+    // needs no body.
+    test.case("the ones a caller actually writes")
+    test.assert(mqttpkt.REASON_SUCCESS == 0x00)
+    test.assert(mqttpkt.REASON_GRANTED_QOS_1 == 0x01)
+    test.assert(mqttpkt.REASON_GRANTED_QOS_2 == 0x02)
+    test.assert(mqttpkt.REASON_UNSPECIFIED_ERROR == 0x80)
+    test.assert(mqttpkt.REASON_PROTOCOL_ERROR == 0x82)
+    test.assert(mqttpkt.REASON_PACKET_TOO_LARGE == 0x95)
+
+    test.case("and the property identifiers")
+    test.assert(mqttpkt.PROP_PAYLOAD_FORMAT_INDICATOR == 0x01)
+    test.assert(mqttpkt.PROP_CONTENT_TYPE == 0x03)
+    test.assert(mqttpkt.PROP_RESPONSE_TOPIC == 0x08)
+    test.assert(mqttpkt.PROP_SESSION_EXPIRY_INTERVAL == 0x11)
+    test.assert(mqttpkt.PROP_USER_PROPERTY == 0x26)
+    test.assert(mqttpkt.PROP_MAXIMUM_PACKET_SIZE == 0x27)
+
+@test
+fn test_a_packet_kind_round_trips_through_its_four_bits() [io]
+    test.case("kind_byte")
+    test.assert(mqttpkt.kind_byte(Connect) == 1)
+    test.assert(mqttpkt.kind_byte(ConnAck) == 2)
+    test.assert(mqttpkt.kind_byte(Publish) == 3)
+    test.assert(mqttpkt.kind_byte(Subscribe) == 8)
+    test.assert(mqttpkt.kind_byte(PingReq) == 12)
+    test.assert(mqttpkt.kind_byte(Disconnect) == 14)
+    test.assert(mqttpkt.kind_byte(Auth) == 15)
+
+    test.case("kind_of")
+    match mqttpkt.kind_of(3)
+        Some(Publish) => test.assert(true)
+        _             => test.fail("3 is PUBLISH")
+
+    test.case("and 0 is reserved")
+    match mqttpkt.kind_of(0)
+        None    => test.assert(true)
+        Some(_) => test.fail("MQTT reserves packet type 0")
+
+@test
+fn test_four_packets_share_one_struct_and_the_variant_says_which() [io]
+    // THE DESIGN DECISION, ASSERTED.  PUBACK, PUBREC, PUBREL and
+    // PUBCOMP are identical on the wire; four near-identical structs
+    // would have meant four near-identical decoders and no more
+    // information for a caller.
+    test.case("one MqttAck, four packets")
+    let a = MqttAck { packet_id: 42, reason: success(), properties: [] }
+    match mqttpkt.packet_kind(PubAckPacket(a))
+        PubAck => test.assert(true)
+        _      => test.fail("the variant says which packet this is")
+    match mqttpkt.packet_kind(PubRelPacket(a))
+        PubRel => test.assert(true)
+        _      => test.fail("the same struct, a different packet")
+
+@test
+fn test_auth_belongs_to_5_0_and_everything_else_to_both() [io]
+    test.case("kind_in_version")
+    test.assert(mqttpkt.kind_in_version(Auth, Mqtt50))
+    test.assert(not mqttpkt.kind_in_version(Auth, Mqtt311))
+
+    test.case("and the other fourteen are in both")
+    test.assert(mqttpkt.kind_in_version(Connect, Mqtt311))
+    test.assert(mqttpkt.kind_in_version(Connect, Mqtt50))
+    test.assert(mqttpkt.kind_in_version(Disconnect, Mqtt311))
+    test.assert(mqttpkt.kind_in_version(Publish, Mqtt311))
+
+@test
+fn test_the_packet_identifier_rule_is_a_function_rather_than_a_paragraph() [io]
+    // What decides a PUBLISH's shape, and the thing a caller gets
+    // wrong: QoS 0 has no identifier, QoS 1 and 2 have one, and every
+    // acknowledgement has one whatever the QoS.
+    test.case("PUBLISH")
+    test.assert(not mqttpkt.needs_packet_id(Publish, AtMostOnce))
+    test.assert(mqttpkt.needs_packet_id(Publish, AtLeastOnce))
+    test.assert(mqttpkt.needs_packet_id(Publish, ExactlyOnce))
+
+    test.case("the acknowledgements, whatever the QoS")
+    test.assert(mqttpkt.needs_packet_id(PubAck, AtMostOnce))
+    test.assert(mqttpkt.needs_packet_id(Subscribe, AtMostOnce))
+    test.assert(mqttpkt.needs_packet_id(UnsubAck, AtMostOnce))
+
+    test.case("and the ones that carry nothing at all")
+    test.assert(not mqttpkt.needs_packet_id(PingReq, AtMostOnce))
+    test.assert(not mqttpkt.needs_packet_id(Connect, AtMostOnce))
+
+@test
+fn test_the_fixed_header_flags_are_the_ones_the_specification_fixes() [io]
+    // A receiver MUST close the connection on a packet that gets these
+    // wrong, so an encoder that computed them differently from a
+    // decoder's expectation would be unusable against itself.
+    test.case("PUBREL, SUBSCRIBE and UNSUBSCRIBE are 2")
+    let a = MqttAck { packet_id: 1, reason: success(), properties: [] }
+    test.assert(mqttpkt.fixed_header_flags(PubRelPacket(a)) == 2)
+
+    test.case("and most of the rest are 0")
+    test.assert(mqttpkt.fixed_header_flags(PubAckPacket(a)) == 0)
+    test.assert(mqttpkt.fixed_header_flags(PingReqPacket) == 0)
+
+    test.case("a PUBLISH computes them from dup, qos and retain")
+    let p = MqttPublish {
+        topic: "sport", packet_id: Some(7), qos: AtLeastOnce,
+        retain: true, dup: false, payload: [], properties: [] }
+    // qos 1 is bits 1-2, retain is bit 0: 0b0011.
+    test.assert(mqttpkt.fixed_header_flags(PublishPacket(p)) == 3)
+
+@test
+fn test_failure_is_version_dependent_because_the_numbering_is() [io]
+    // 3.1.1's CONNACK failures are 1-5 and 5.0's are 0x80 up, and a
+    // predicate that assumed one would be wrong half the time on a
+    // broker that serves both.
+    test.case("MQTT 5.0")
+    test.assert(mqttpkt.is_failure(MqttReasonCode { code: 0x80 }, Mqtt50))
+    test.assert(not mqttpkt.is_failure(MqttReasonCode { code: 0x02 }, Mqtt50))
+
+    test.case("MQTT 3.1.1")
+    test.assert(mqttpkt.is_failure(MqttReasonCode { code: 5 }, Mqtt311))
+    test.assert(not mqttpkt.is_failure(success(), Mqtt311))
+
+@test
+fn test_a_reason_code_has_a_name_for_a_log() [io]
+    test.case("reason_text")
+    test.assert(mqttpkt.reason_text(success(), Mqtt50) == "Success")
+    test.assert(mqttpkt.reason_text(MqttReasonCode { code: 0x77 }, Mqtt50) == "")
+
+@test
+fn test_a_property_identifier_says_how_many_bytes_its_value_takes() [io]
+    // What makes a property section skippable: a decoder that meets a
+    // property it does not care about still knows how far to step.
+    test.case("property_kind")
+    match mqttpkt.property_kind(mqttpkt.PROP_PAYLOAD_FORMAT_INDICATOR)
+        Some(KindByte) => test.assert(true)
+        _              => test.fail("the payload format indicator is one byte")
+    match mqttpkt.property_kind(mqttpkt.PROP_SESSION_EXPIRY_INTERVAL)
+        Some(KindFourByte) => test.assert(true)
+        _                  => test.fail("a session expiry is four bytes")
+    match mqttpkt.property_kind(mqttpkt.PROP_USER_PROPERTY)
+        Some(KindPair) => test.assert(true)
+        _              => test.fail("a user property is a name and a value")
+
+    test.case("and an unassigned identifier has no shape")
+    match mqttpkt.property_kind(0x77)
+        None    => test.assert(true)
+        Some(_) => test.fail("MQTT 5.0 assigns no 0x77")
+
+@test
+fn test_a_property_belongs_to_the_packets_the_specification_lists() [io]
+    test.case("property_allowed_in")
+    test.assert(mqttpkt.property_allowed_in(mqttpkt.PROP_RESPONSE_TOPIC, Publish))
+    test.assert(not mqttpkt.property_allowed_in(mqttpkt.PROP_RESPONSE_TOPIC, PingReq))
+    test.assert(mqttpkt.property_allowed_in(mqttpkt.PROP_SERVER_KEEP_ALIVE, ConnAck))
+    test.assert(not mqttpkt.property_allowed_in(mqttpkt.PROP_SERVER_KEEP_ALIVE, Connect))
+
+@test
+fn test_only_two_properties_may_repeat() [io]
+    test.case("property_repeatable")
+    test.assert(mqttpkt.property_repeatable(mqttpkt.PROP_USER_PROPERTY))
+    test.assert(mqttpkt.property_repeatable(mqttpkt.PROP_SUBSCRIPTION_IDENTIFIER))
+    test.assert(not mqttpkt.property_repeatable(mqttpkt.PROP_CONTENT_TYPE))
+
+@test
+fn test_a_property_section_is_searched_and_keeps_its_order() [io]
+    // A search rather than a map, for the reason http-codec-nv's header
+    // lookup is a search: a handful of entries, and a proxy forwarding
+    // one has to preserve what the peer sent.
+    test.case("find_property")
+    let props = [
+        MqttProperty { id: mqttpkt.PROP_CONTENT_TYPE, value: PropText("text/plain") },
+        MqttProperty { id: mqttpkt.PROP_USER_PROPERTY, value: PropPair("a", "1") },
+        MqttProperty { id: mqttpkt.PROP_USER_PROPERTY, value: PropPair("b", "2") }]
+    match mqttpkt.find_property(props, mqttpkt.PROP_CONTENT_TYPE)
+        Some(p) => test.assert(p.id == mqttpkt.PROP_CONTENT_TYPE)
+        None    => test.fail("it is the first one")
+
+    test.case("user_properties keeps both, in order")
+    test.assert(list.len(mqttpkt.user_properties(props)) == 2)
+
+    test.case("and a property that is not there is None")
+    match mqttpkt.find_property(props, mqttpkt.PROP_TOPIC_ALIAS)
+        None    => test.assert(true)
+        Some(_) => test.fail("nothing set a topic alias")
