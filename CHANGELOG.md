@@ -4,6 +4,10 @@ Every published version, newest first. This file is on the publish
 allow-list, so it travels with the package: it is the only thing a
 consumer deciding whether to upgrade can read.
 
+## 0.0.3 — 2026-09-15
+
+README rewritten to the package README style guide (docs/writing-a-readme.md); no change to the interface.
+
 ## 0.0.2 — 2026-09-10
 
 - **Toolchain floor is 0.8.9**: the bodies and signatures use what 0.8.9 added (`todo()`, a bound effect parameter, the four layers), and the manifest says so instead of letting an older toolchain fail on an undefined function.  No signature changed.
@@ -67,3 +71,16 @@ an undefined upper-case interpolation name reaches codegen and produces
 invalid LLVM IR rather than an E2003
 (`an-undefined-uppercase-interpolation-name-reaches-codegen-instead-of-e2003`,
 filed from this lane).
+
+### Design notes
+
+The port starts from `mqttbytes`, the codec half of `rumqttc`, and
+changes three of its shapes.  `mqttbytes` has two modules, `v4` and
+`v5`, with a near-duplicate of every packet in each; here there is one
+set of types with `MqttVersion` as an argument, because a broker
+serving both versions on one port cannot use two parallel type sets.
+Its four acknowledgement packets become one `MqttAck` told apart by the
+`MqttPacket` variant, because the four are identical on the wire.  And
+its forty-odd reason-code variants become one `MqttReasonCode` around an
+`Int` with `is_failure` and `reason_text` beside it, because the
+question a caller asks is almost never which code it is.
