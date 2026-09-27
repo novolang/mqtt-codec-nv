@@ -1,0 +1,179 @@
+// tests/roundtrip_tests.nv — properties over generated packets.
+//
+// A fixed-seed generator builds packets of every kind, in both
+// versions, and each test states a property that must hold for every
+// one of them.
+//
+//   decode(encode(p)) encodes to the same bytes.
+//   encoded_len(p) is the length of encode(p).
+//   A stream of packets split at any byte reads back the same packets.
+//   Every topic a generated filter matches is a legal topic name.
+
+use std.test
+use std.str
+use mqttread
+use mqttwrite
+use mqttpkt
+use mqtttopic
+
+// A linear congruential generator: the state and the next draw.
+struct Draw
+    seed: Int
+    value: Int
+
+fn draw(seed: Int, bound: Int) -> Draw
+    let next = (seed * 1103515245 + 12345) & 0x7FFFFFFF
+    Draw { seed: next, value: (next >> 8) % bound }
+
+fn same(a: [u8], b: [u8]) -> Bool
+    if list.len(a) != list.len(b)
+        return false
+    for i in 0..list.len(a)
+        if a[i] != b[i]
+            return false
+    true
+
+fn qos(n: Int) -> MqttQos
+    match n % 3
+        0 => AtMostOnce
+        1 => AtLeastOnce
+        _ => ExactlyOnce
+
+fn topic(n: Int) -> Str
+    let parts = ["sport", "tennis", "a", "é", "x y", "\$SYS"]
+    let a = parts[n % 6]
+    let b = parts[n / 6 % 5]
+    if a == "\$SYS"
+        return "stats/" + b
+    a + "/" + b
+
+// The properties a PUBLISH may carry, drawn from the seed.
+fn publish_props(seed: Int, v: MqttVersion) -> [MqttProperty]
+    if v == Mqtt311
+        return []
+    let d = draw(seed, 4)
+    match d.value
+        0 => []
+        1 => [MqttProperty { id: mqttpkt.PROP_CONTENT_TYPE, value: PropText("text/plain") }]
+        2 => [MqttProperty { id: mqttpkt.PROP_MESSAGE_EXPIRY_INTERVAL,
+            value: PropFourByte(d.seed & 0xFFFF) },
+              MqttProperty { id: mqttpkt.PROP_USER_PROPERTY, value: PropPair("k", "v") }]
+        _ => [MqttProperty { id: mqttpkt.PROP_CORRELATION_DATA,
+            value: PropBinary([0x01 as u8, 0x02 as u8]) },
+              MqttProperty { id: mqttpkt.PROP_SUBSCRIPTION_IDENTIFIER,
+            value: PropVarInt(d.seed & 0x3FFF) }]
+
+fn ack_reason(seed: Int, v: MqttVersion) -> MqttReasonCode
+    if v == Mqtt311
+        return MqttReasonCode { code: 0 }
+    MqttReasonCode { code: [0x00, 0x10, 0x80, 0x87][seed % 4] }
+
+// One generated packet of kind number `k` (1 to 15).
+fn gen(seed: Int, k: Int, v: MqttVersion) -> MqttPacket
+    let id = 1 + seed % 65535
+    let q = qos(seed)
+    let a = MqttAck { packet_id: id, reason: ack_reason(seed, v), properties: [] }
+    match k
+        1  =>
+            var will: ?MqttWill = None
+            if seed % 2 == 0
+                will = Some(MqttWill { topic: topic(seed), payload: [0x77 as u8], qos: q,
+                                       retain: seed % 4 == 0, properties: [] })
+            var user: ?Str = None
+            if seed % 3 == 0
+                user = Some("user")
+            ConnectPacket(MqttConnect { version: v, client_id: "dev-" + str.from_int(seed % 100),
+                                        clean_start: seed % 2 == 1, keep_alive: seed % 600,
+                                        username: user, password: None, will: will,
+                                        properties: [] })
+        2  => ConnAckPacket(MqttConnAck { session_present: seed % 2 == 0,
+                                          reason: MqttReasonCode { code: seed % 6 }, properties: [] })
+        3  =>
+            var pid: ?Int = None
+            if q != AtMostOnce
+                pid = Some(id)
+            PublishPacket(MqttPublish { topic: topic(seed), packet_id: pid, qos: q,
+                                        retain: seed % 2 == 0, dup: q != AtMostOnce and seed % 5 == 0,
+                                        payload: list.map(0..seed % 40, i => (i * 7) as u8),
+                                        properties: publish_props(seed, v) })
+        4  => PubAckPacket(a)
+        5  => PubRecPacket(a)
+        6  => PubRelPacket(a)
+        7  => PubCompPacket(a)
+        8  => SubscribePacket(MqttSubscribe { packet_id: id, properties: [],
+                                              subscriptions: [MqttSubscription { filter: "sport/+", qos: q,
+                                                  no_local: false, retain_as_published: false, retain_handling: 0 },
+                                                              MqttSubscription { filter: "#", qos: AtMostOnce,
+                                                  no_local: false, retain_as_published: false, retain_handling: 0 }] })
+        9  => SubAckPacket(MqttSubAck { packet_id: id, reasons: [MqttReasonCode { code: seed % 3 }], properties: [] })
+        10 => UnsubscribePacket(MqttUnsubscribe { packet_id: id, filters: [topic(seed), "a/#"], properties: [] })
+        11 =>
+            var reasons: [MqttReasonCode] = []
+            if v == Mqtt50
+                reasons = [MqttReasonCode { code: 0 }, MqttReasonCode { code: 0x11 }]
+            UnsubAckPacket(MqttUnsubAck { packet_id: id, reasons: reasons, properties: [] })
+        12 => PingReqPacket
+        13 => PingRespPacket
+        14 => DisconnectPacket(MqttDisconnect { reason: ack_reason(seed, v), properties: [] })
+        _  => AuthPacket(MqttAuth { reason: MqttReasonCode { code: 0x18 }, properties: [] })
+
+fn versions() -> [MqttVersion]
+    [Mqtt311, Mqtt50]
+
+@test
+fn test_a_decoded_packet_encodes_to_the_same_bytes() [io]
+    for v in versions()
+        var seed = 11
+        for i in 0..150
+            let d = draw(seed, 15)
+            seed = d.seed
+            let k = d.value + 1
+            if mqttpkt.kind_in_version(mqttpkt.kind_of(k) ?? PingReq, v)
+                let p = gen(seed, k, v)
+                match mqttwrite.encode(p, v)
+                    Err(e)   => test.fail("seed ${seed} kind ${k}: ${e.message()}")
+                    Ok(wire) =>
+                        test.assert(mqttwrite.encoded_len(p, v) == Ok(list.len(wire)))
+                        match mqttread.decode(wire, v, mqttread.default_limits())
+                            Err(e)   => test.fail("seed ${seed} kind ${k}: ${e.message()}")
+                            Ok(back) =>
+                                match mqttwrite.encode(back, v)
+                                    Ok(again) => test.assert(same(again, wire))
+                                    Err(e)    => test.fail(e.message())
+
+@test
+fn test_a_stream_split_anywhere_reads_back_the_same_packets() [io]
+    var stream: [u8] = []
+    var count = 0
+    for k in 1..15
+        match mqttwrite.encode(gen(k * 17, k, Mqtt50), Mqtt50)
+            Ok(wire) =>
+                stream = list.append(stream, wire)
+                count = count + 1
+            Err(e)   => test.fail(e.message())
+    for cut in 0..list.len(stream) + 1
+        let r = mqttread.reader(Mqtt50, mqttread.default_limits())
+        var seen = 0
+        let first = mqttread.feed(r, list.slice(stream, 0, cut))!
+        var step = first
+        for i in 0..count + 1
+            if let Some(_) = step.packet
+                seen = seen + 1
+                step = mqttread.take(step.reader)!
+        step = mqttread.feed(step.reader, list.slice(stream, cut, list.len(stream)))!
+        for i in 0..count + 1
+            if let Some(_) = step.packet
+                seen = seen + 1
+                step = mqttread.take(step.reader)!
+        test.assert(seen == count)
+        test.assert(mqttread.pending_len(step.reader) == 0)
+
+@test
+fn test_a_matching_filter_never_accepts_an_illegal_name() [io]
+    let filters = ["#", "+", "sport/#", "sport/+", "+/+", "\$SYS/#", "a/+/b"]
+    let names = ["sport", "sport/tennis", "a//b", "a/x/b", "\$SYS/load", "/", "sport/+", "a/#"]
+    for f in filters
+        for n in names
+            if mqtttopic.matches(f, n)
+                test.assert(mqtttopic.is_valid_topic_name(n))
+                test.assert(mqtttopic.level_count(n) >= 1)

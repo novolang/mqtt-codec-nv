@@ -1,0 +1,215 @@
+// tests/tables_tests.nv — the specification's tables, entry by entry.
+//
+// MQTT 5.0 § 2.2.2.2 gives every property an identifier, a wire shape
+// and the packets it may appear in, and § 2.4 names every reason code.
+// The tests below walk every identifier and every code, so a table
+// entry that drifts from the specification fails here.  The error
+// messages, the offsets and the DISCONNECT reasons are checked for
+// every variant.
+
+use std.test
+use std.str
+use mqttpkt
+use mqtterr
+use mqttread
+use mqttwrite
+
+fn all_kinds() -> [MqttPacketKind]
+    [Connect, ConnAck, Publish, PubAck, PubRec, PubRel, PubComp, Subscribe, SubAck,
+     Unsubscribe, UnsubAck, PingReq, PingResp, Disconnect, Auth]
+
+// How many packets a property may appear in.
+fn packets_for(id: Int) -> Int
+    var n = 0
+    for k in all_kinds()
+        if mqttpkt.property_allowed_in(id, k)
+            n = n + 1
+    n
+
+@test
+fn test_every_property_identifier_has_its_shape_and_its_packets() [io]
+    // Identifier, shape, and the number of packets it may appear in.
+    test.case("the assigned identifiers")
+    let expected = [(0x01, 1, 1), (0x02, 4, 1), (0x03, 6, 1), (0x08, 6, 1), (0x09, 5, 1),
+                    (0x0B, 3, 2), (0x11, 4, 3), (0x12, 6, 1), (0x13, 2, 1), (0x15, 6, 3),
+                    (0x16, 5, 3), (0x17, 1, 1), (0x18, 4, 0), (0x19, 1, 1), (0x1A, 6, 1),
+                    (0x1C, 6, 2), (0x1F, 6, 9), (0x21, 2, 2), (0x22, 2, 2), (0x23, 2, 1),
+                    (0x24, 1, 1), (0x25, 1, 1), (0x26, 7, 13), (0x27, 4, 2), (0x28, 1, 1),
+                    (0x29, 1, 1), (0x2A, 1, 1)]
+    for e in expected
+        let (id, shape, count) = e
+        match mqttpkt.property_kind(id)
+            None    => test.fail("${id} is assigned")
+            Some(k) => test.assert(shape_number(k) == shape)
+        test.assert(packets_for(id) == count)
+
+    test.case("and nothing else is")
+    var assigned = 0
+    for id in 0..256
+        if mqttpkt.property_kind(id) != None
+            assigned = assigned + 1
+    test.assert(assigned == 27)
+    test.assert(packets_for(0x77) == 0)
+
+    test.case("the will properties")
+    var will = 0
+    for id in 0..64
+        if mqttpkt.will_property_allowed(id)
+            will = will + 1
+    test.assert(will == 7)
+    test.assert(mqttpkt.will_property_allowed(mqttpkt.PROP_WILL_DELAY_INTERVAL))
+    test.assert(not mqttpkt.will_property_allowed(mqttpkt.PROP_SESSION_EXPIRY_INTERVAL))
+
+fn shape_number(k: MqttPropertyKind) -> Int
+    match k
+        KindByte     => 1
+        KindTwoByte  => 2
+        KindVarInt   => 3
+        KindFourByte => 4
+        KindBinary   => 5
+        KindText     => 6
+        KindPair     => 7
+
+@test
+fn test_every_reason_code_has_its_name() [io]
+    test.case("MQTT 5.0 names forty-three codes")
+    var named = 0
+    for code in 0..256
+        if mqttpkt.reason_text(MqttReasonCode { code: code }, Mqtt50) != ""
+            named = named + 1
+    test.assert(named == 43)
+    test.assert(mqttpkt.reason_text(MqttReasonCode { code: 0x87 }, Mqtt50) == "Not authorized")
+    test.assert(mqttpkt.reason_text(MqttReasonCode { code: 0xA2 }, Mqtt50) == "Wildcard Subscriptions not supported")
+
+    test.case("MQTT 3.1.1 names the six CONNACK return codes and SUBACK's failure")
+    var old = 0
+    for code in 0..256
+        if mqttpkt.reason_text(MqttReasonCode { code: code }, Mqtt311) != ""
+            old = old + 1
+    test.assert(old == 7)
+    test.assert(mqttpkt.reason_text(MqttReasonCode { code: 5 }, Mqtt311) == "Connection Refused, not authorized")
+
+    test.case("failure is 0x80 and up in 5.0, and 1 to 5 and 0x80 in 3.1.1")
+    var failures = 0
+    for code in 0..256
+        if mqttpkt.is_failure(MqttReasonCode { code: code }, Mqtt311)
+            failures = failures + 1
+    test.assert(failures == 6)
+    test.assert(not mqttpkt.is_failure(MqttReasonCode { code: 0x7F }, Mqtt50))
+
+@test
+fn test_every_packet_kind_has_its_number_and_its_name() [io]
+    var n = 1
+    for k in all_kinds()
+        test.assert(mqttpkt.kind_byte(k) == n)
+        test.assert(mqttpkt.kind_of(n) == Some(k))
+        test.assert(str.len(mqtterr.kind_name(k)) > 0)
+        n = n + 1
+    test.assert(mqttpkt.kind_of(16) == None)
+    test.assert(mqtterr.kind_name(UnsubAck) == "UNSUBACK")
+    test.case("packet_kind reads every variant")
+    let a = MqttAck { packet_id: 1, reason: MqttReasonCode { code: 0 }, properties: [] }
+    let packets = [
+        ConnectPacket(MqttConnect { version: Mqtt50, client_id: "c", clean_start: true, keep_alive: 0,
+                                    username: None, password: None, will: None, properties: [] }),
+        ConnAckPacket(MqttConnAck { session_present: false, reason: MqttReasonCode { code: 0 }, properties: [] }),
+        PublishPacket(MqttPublish { topic: "a", packet_id: None, qos: AtMostOnce, retain: false, dup: false,
+                                    payload: [], properties: [] }),
+        PubAckPacket(a), PubRecPacket(a), PubRelPacket(a), PubCompPacket(a),
+        SubscribePacket(MqttSubscribe { packet_id: 1, subscriptions: [], properties: [] }),
+        SubAckPacket(MqttSubAck { packet_id: 1, reasons: [], properties: [] }),
+        UnsubscribePacket(MqttUnsubscribe { packet_id: 1, filters: [], properties: [] }),
+        UnsubAckPacket(MqttUnsubAck { packet_id: 1, reasons: [], properties: [] }),
+        PingReqPacket, PingRespPacket,
+        DisconnectPacket(MqttDisconnect { reason: MqttReasonCode { code: 0 }, properties: [] }),
+        AuthPacket(MqttAuth { reason: MqttReasonCode { code: 0 }, properties: [] })]
+    let kinds = all_kinds()
+    for i in 0..list.len(packets)
+        test.assert(mqttpkt.packet_kind(packets[i]) == kinds[i])
+    test.assert(mqttpkt.fixed_header_flags(SubscribePacket(MqttSubscribe { packet_id: 1, subscriptions: [], properties: [] })) == 2)
+    test.assert(mqttpkt.fixed_header_flags(UnsubscribePacket(MqttUnsubscribe { packet_id: 1, filters: [], properties: [] })) == 2)
+    test.assert(mqttpkt.needs_packet_id(PubRec, AtMostOnce))
+    test.assert(mqttpkt.needs_packet_id(PubComp, AtMostOnce))
+    test.assert(mqttpkt.needs_packet_id(SubAck, AtMostOnce))
+    test.assert(mqttpkt.needs_packet_id(Unsubscribe, AtMostOnce))
+    test.assert(mqttpkt.needs_packet_id(PubRel, AtMostOnce))
+
+// Every decode refusal, one of each.
+fn every_decode_error() -> [MqttDecodeError]
+    [PacketTooShort(1, 2), RemainingLengthTooLong(1), RemainingLengthMismatch(3, 2),
+     UnknownPacketKind(0), BadFixedHeaderFlags(PingReq, 1), BadProtocolName("MQIsdp"),
+     UnsupportedProtocolLevel(3), BadQosValue(3, 0), MissingPacketId(PubAck),
+     ZeroPacketId(PubAck), UnexpectedPacketId(Publish), DupOnQos0, BadUtf8String(4),
+     StringOverrunsPacket(2, 5), BadTopic(2, WildcardInName(0)), EmptySubscriptionList(Subscribe),
+     UnknownProperty(0x77, 6), DuplicateProperty(3, 10), PropertyNotAllowed(0x13, Publish),
+     PropertiesOnV311(Publish), PacketNotInVersion(Auth, Mqtt311), PacketTooLarge(4, 3),
+     TrailingBytesInPacket(PingReq, 1), TooManyProperties(2, 1), SourceReadFailed("closed")]
+
+@test
+fn test_every_decode_refusal_has_a_message_an_offset_and_a_reason() [io]
+    let offsets = [1, 1, -1, 0, 0, -1, -1, 0, -1, -1, -1, 0, 4, 2, 2, -1, 6, 10, -1, -1, -1, -1, -1, -1, -1]
+    let reasons = [0x81, 0x81, 0x81, 0x82, 0x82, 0x82, 0x82, 0x82, 0x82, 0x82, 0x82, 0x82, 0x81, 0x81,
+                   0x90, 0x82, 0x81, 0x82, 0x82, 0x82, 0x82, 0x95, 0x81, 0x82, 0x80]
+    let errors = every_decode_error()
+    for i in 0..list.len(errors)
+        test.assert(str.len(errors[i].message()) > 0)
+        test.assert(mqtterr.offset_of(errors[i]) == offsets[i])
+        test.assert(mqtterr.disconnect_reason(errors[i]).code == reasons[i])
+    test.assert(UnexpectedPacketId(Publish).message() == "PUBLISH at QoS 0 has a packet identifier")
+    test.assert(PropertiesOnV311(Publish).message() == "PUBLISH carries properties on MQTT 3.1.1")
+    test.assert(PacketNotInVersion(Auth, Mqtt311).message() == "AUTH does not exist in MQTT 3.1.1")
+    test.assert(SourceReadFailed("closed").message() == "the source failed: closed")
+
+@test
+fn test_every_topic_fault_has_words_and_a_reason() [io]
+    let faults = [EmptyTopic, TopicTooLong(65536), WildcardInName(0), NulInTopic(1),
+                  MultiLevelNotLast(2), WildcardNotWholeLevel(1), BadUtf8Topic(1), EmptyShareGroup,
+                  WildcardInShareGroup(7), SharedSubscriptionNotInVersion]
+    let reasons = [0x81, 0x81, 0x90, 0x81, 0x8F, 0x8F, 0x81, 0x8F, 0x8F, 0x9E]
+    for i in 0..list.len(faults)
+        test.assert(str.len(mqtterr.fault_text(faults[i])) > 0)
+        test.assert(mqtterr.disconnect_reason(BadTopic(0, faults[i])).code == reasons[i])
+    test.assert(mqtterr.fault_text(EmptyShareGroup) == "the share group is empty")
+
+@test
+fn test_every_encode_refusal_has_a_message() [io]
+    let errors = [VarIntOutOfRange(-1), TopicInvalidToWrite(EmptyTopic), PacketIdRequired(Publish),
+                  PacketIdForbidden(Publish), ZeroPacketIdToWrite(PubAck), DupOnQos0ToWrite,
+                  FieldNotInVersion("properties", Mqtt311), StringNotWritable(65536),
+                  EmptySubscription(Subscribe), BadRetainHandling(3), PacketTooLargeToWrite(268435456),
+                  PropertyNotAllowedToWrite(0x13, Publish), DuplicatePropertyToWrite(3)]
+    for e in errors
+        test.assert(str.len(e.message()) > 0)
+    test.assert(FieldNotInVersion("the AUTH packet", Mqtt50).message() == "the AUTH packet does not exist in MQTT 5.0")
+
+@test
+fn test_a_will_that_retains_and_a_will_whose_payload_overruns() [io]
+    let will = MqttWill { topic: "w", payload: [0x78 as u8], qos: ExactlyOnce, retain: true, properties: [] }
+    let c = MqttConnect { version: Mqtt311, client_id: "c", clean_start: false, keep_alive: 30,
+                          username: Some("u"), password: Some([0x70 as u8]), will: Some(will), properties: [] }
+    match mqttwrite.encode(ConnectPacket(c), Mqtt311)
+        Err(e)   => test.fail(e.message())
+        Ok(wire) =>
+            // User name, password, will retain, will QoS 2, will.
+            test.assert((wire[9] as Int) == 0xF4)
+            match mqttread.decode(wire, Mqtt311, mqttread.default_limits())
+                Ok(ConnectPacket(back)) =>
+                    match back.will
+                        Some(w) =>
+                            test.assert(w.retain)
+                            test.assert(w.qos == ExactlyOnce)
+                        None    => test.fail("the will reads back")
+                _                       => test.fail("the CONNECT reads back")
+            // Cut the packet inside the will payload.
+            var cut = list.slice(wire, 0, 20)
+            cut[1] = 18 as u8
+            match mqttread.decode(cut, Mqtt311, mqttread.default_limits())
+                Ok(_)  => test.fail("the will payload overruns")
+                Err(e) => test.assert(e.message() == "the string at 18 declares 1 bytes, past the end of the packet")
+
+@test
+fn test_an_incomplete_property_identifier_is_refused() [io]
+    let wire: [u8] = [0x30 as u8, 0x05 as u8, 0x00 as u8, 0x01 as u8, 0x61 as u8, 0x01 as u8, 0x80 as u8]
+    match mqttread.decode(wire, Mqtt50, mqttread.default_limits())
+        Ok(_)  => test.fail("0x80 starts an identifier that never ends")
+        Err(e) => test.assert(mqtterr.offset_of(e) == 6)

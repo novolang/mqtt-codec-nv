@@ -1,0 +1,342 @@
+// tests/packets_tests.nv — every control packet, both versions, byte
+// for byte.
+//
+// Each vector is written out as hex and was checked by hand against the
+// OASIS specifications: MQTT 3.1.1 chapter 3 and MQTT 5.0 chapter 3,
+// field by field, with the remaining length counted from the fields.
+// Each test decodes the bytes, checks the fields, and encodes the value
+// back, and the encoding has to be the same bytes.
+
+use std.test
+use std.str
+use mqttread
+use mqttwrite
+use mqttpkt
+
+// The value of one hex digit, or -1.
+fn nibble(c: Int) -> Int
+    if c >= '0' and c <= '9'
+        return c - '0'
+    if c >= 'a' and c <= 'f'
+        return c - 'a' + 10
+    -1
+
+// The bytes a hex string spells, ignoring spaces.
+fn hex(s: Str) -> [u8]
+    var out: [u8] = []
+    var high = -1
+    for i in 0..str.len(s)
+        let v = nibble(str.byte_at_or(s, i, 0))
+        if v >= 0
+            if high < 0
+                high = v
+            else
+                out = list.push(out, (high * 16 + v) as u8)
+                high = -1
+    out
+
+// Whether two byte lists are equal.
+fn same(a: [u8], b: [u8]) -> Bool
+    if list.len(a) != list.len(b)
+        return false
+    for i in 0..list.len(a)
+        if a[i] != b[i]
+            return false
+    true
+
+// The packet a vector decodes to, or a PINGREQ when it does not decode
+// (the caller's assertions then fail on the kind).
+fn read(v: Str, version: MqttVersion) -> MqttPacket [io]
+    match mqttread.decode(hex(v), version, mqttread.default_limits())
+        Ok(p)  => p
+        Err(e) =>
+            println("decode failed: ${e.message()}")
+            PingReqPacket
+
+// Whether a packet encodes back to the vector.
+fn writes(p: MqttPacket, version: MqttVersion, v: Str) -> Bool [io]
+    match mqttwrite.encode(p, version)
+        Ok(b)  => same(b, hex(v))
+        Err(e) =>
+            println("encode failed: ${e.message()}")
+            false
+
+// The vector decodes, and its value encodes back to it.
+fn round_trips(v: Str, version: MqttVersion) -> Bool [io]
+    writes(read(v, version), version, v)
+
+fn text(s: ?Str) -> Str
+    s ?? "<none>"
+
+@test
+fn test_a_3_1_1_connect_with_a_will_a_user_and_a_password() [io]
+    // Connect Flags 0xCE: user name, password, will QoS 1, will, clean
+    // session.  The same byte as the specification's own example.
+    let v = "10 29 0004 4d515454 04 ce 000a 0004 74657374 0002 2f61 0007 6f66666c696e65 0006 72756d717474 0002 6d71"
+    match read(v, Mqtt311)
+        ConnectPacket(c) =>
+            test.assert(c.version == Mqtt311)
+            test.assert(c.client_id == "test")
+            test.assert(c.keep_alive == 10)
+            test.assert(c.clean_start)
+            test.assert(text(c.username) == "rumqtt")
+            match c.password
+                Some(p) => test.assert(list.len(p) == 2)
+                None    => test.fail("the password flag is set")
+            match c.will
+                Some(w) =>
+                    test.assert(w.topic == "/a")
+                    test.assert(list.len(w.payload) == 7)
+                    test.assert(w.qos == AtLeastOnce)
+                    test.assert(not w.retain)
+                None    => test.fail("the will flag is set")
+        _                => test.fail("0x10 is CONNECT")
+    test.assert(round_trips(v, Mqtt311))
+
+@test
+fn test_a_minimal_3_1_1_connect() [io]
+    let v = "10 0d 0004 4d515454 04 02 003c 0001 63"
+    test.assert(round_trips(v, Mqtt311))
+    match mqttwrite.connect(Mqtt311, "c", 60, true)
+        Ok(c)  => test.assert(writes(ConnectPacket(c), Mqtt311, v))
+        Err(_) => test.fail("that is an ordinary CONNECT")
+
+@test
+fn test_a_5_0_connect_with_a_session_expiry() [io]
+    let v = "10 13 0004 4d515454 05 02 003c 05 11 0000003c 0001 63"
+    match read(v, Mqtt50)
+        ConnectPacket(c) =>
+            test.assert(c.version == Mqtt50)
+            match mqttpkt.find_property(c.properties, mqttpkt.PROP_SESSION_EXPIRY_INTERVAL)
+                Some(p) => test.assert(p.value == PropFourByte(60))
+                None    => test.fail("the session expiry is there")
+        _                => test.fail("0x10 is CONNECT")
+    test.assert(round_trips(v, Mqtt50))
+
+@test
+fn test_a_5_0_connect_whose_will_has_properties() [io]
+    // The will's properties sit in the payload, before the will topic,
+    // and a Will Delay Interval belongs there and nowhere else.
+    let v = "10 1a 0004 4d515454 05 06 003c 00 0001 63 05 18 00000005 0001 77 0001 78"
+    match read(v, Mqtt50)
+        ConnectPacket(c) =>
+            match c.will
+                Some(w) =>
+                    test.assert(w.topic == "w")
+                    test.assert(list.len(w.properties) == 1)
+                    test.assert(w.properties[0].id == mqttpkt.PROP_WILL_DELAY_INTERVAL)
+                None    => test.fail("the will flag is set")
+        _                => test.fail("0x10 is CONNECT")
+    test.assert(round_trips(v, Mqtt50))
+
+@test
+fn test_a_broker_reads_a_5_0_connect_on_a_3_1_1_reader() [io]
+    // The CONNECT carries its own level, so a broker's reader at 3.1.1
+    // reads a 5.0 CONNECT with its property section.
+    let v = "10 13 0004 4d515454 05 02 003c 05 11 0000003c 0001 63"
+    match read(v, Mqtt311)
+        ConnectPacket(c) => test.assert(c.version == Mqtt50)
+        _                => test.fail("0x10 is CONNECT")
+
+@test
+fn test_connack_in_both_versions() [io]
+    let old = "20 02 01 00"
+    match read(old, Mqtt311)
+        ConnAckPacket(a) =>
+            test.assert(a.session_present)
+            test.assert(a.reason.code == 0)
+        _                => test.fail("0x20 is CONNACK")
+    test.assert(round_trips(old, Mqtt311))
+    // Maximum QoS 1 and Retain Available 0, as a broker announces them.
+    let new = "20 07 00 00 04 24 01 25 00"
+    match read(new, Mqtt50)
+        ConnAckPacket(a) =>
+            test.assert(not a.session_present)
+            test.assert(list.len(a.properties) == 2)
+        _                => test.fail("0x20 is CONNACK")
+    test.assert(round_trips(new, Mqtt50))
+    test.assert(round_trips("20 03 00 87 00", Mqtt50))
+
+@test
+fn test_publish_at_each_qos_in_3_1_1() [io]
+    let q1 = "32 0a 0003 612f62 000a 010203"
+    match read(q1, Mqtt311)
+        PublishPacket(p) =>
+            test.assert(p.topic == "a/b")
+            test.assert(p.packet_id == Some(10))
+            test.assert(p.qos == AtLeastOnce)
+            test.assert(list.len(p.payload) == 3)
+        _                => test.fail("0x32 is PUBLISH at QoS 1")
+    test.assert(round_trips(q1, Mqtt311))
+    let q0 = "31 05 0001 61 6869"
+    match read(q0, Mqtt311)
+        PublishPacket(p) =>
+            test.assert(p.retain)
+            test.assert(p.packet_id == None)
+        _                => test.fail("0x31 is a retained PUBLISH")
+    test.assert(round_trips(q0, Mqtt311))
+    // QoS 2 with DUP and an empty payload.
+    let q2 = "3c 05 0001 74 0001"
+    match read(q2, Mqtt311)
+        PublishPacket(p) =>
+            test.assert(p.dup)
+            test.assert(p.qos == ExactlyOnce)
+            test.assert(list.len(p.payload) == 0)
+        _                => test.fail("0x3C is PUBLISH at QoS 2 with DUP")
+    test.assert(round_trips(q2, Mqtt311))
+
+@test
+fn test_a_5_0_publish_with_properties() [io]
+    let v = "30 11 0001 78 0b 03 0001 74 26 0001 61 0001 62 6869"
+    match read(v, Mqtt50)
+        PublishPacket(p) =>
+            test.assert(list.len(p.properties) == 2)
+            test.assert(list.len(mqttpkt.user_properties(p.properties)) == 1)
+            test.assert(list.len(p.payload) == 2)
+        _                => test.fail("0x30 is PUBLISH")
+    test.assert(round_trips(v, Mqtt50))
+
+@test
+fn test_a_5_0_publish_may_leave_its_topic_to_an_alias() [io]
+    let v = "30 06 0000 03 230005"
+    match read(v, Mqtt50)
+        PublishPacket(p) => test.assert(p.topic == "")
+        _                => test.fail("an aliased PUBLISH decodes")
+    test.assert(round_trips(v, Mqtt50))
+
+@test
+fn test_the_four_acknowledgements_in_3_1_1() [io]
+    test.assert(round_trips("40 02 000a", Mqtt311))
+    test.assert(round_trips("50 02 000a", Mqtt311))
+    test.assert(round_trips("62 02 000a", Mqtt311))
+    test.assert(round_trips("70 02 000a", Mqtt311))
+    match read("62 02 000a", Mqtt311)
+        PubRelPacket(a) =>
+            test.assert(a.packet_id == 10)
+            test.assert(a.reason.code == mqttpkt.REASON_SUCCESS)
+        _               => test.fail("0x62 is PUBREL")
+
+@test
+fn test_a_5_0_acknowledgement_leaves_off_what_it_can() [io]
+    // Success with no properties is the packet identifier alone; a
+    // reason alone is one more byte; a reason and properties is both.
+    test.assert(round_trips("40 02 000a", Mqtt50))
+    let reason_only = "40 03 000a 10"
+    match read(reason_only, Mqtt50)
+        PubAckPacket(a) => test.assert(a.reason.code == 0x10)
+        _               => test.fail("0x40 is PUBACK")
+    test.assert(round_trips(reason_only, Mqtt50))
+    let with_string = "50 09 000a 80 05 1f 0002 6e6f"
+    match read(with_string, Mqtt50)
+        PubRecPacket(a) =>
+            test.assert(a.reason.code == 0x80)
+            test.assert(list.len(a.properties) == 1)
+        _               => test.fail("0x50 is PUBREC")
+    test.assert(round_trips(with_string, Mqtt50))
+    test.assert(round_trips("70 03 000a 92", Mqtt50))
+
+@test
+fn test_subscribe_in_both_versions() [io]
+    let old = "82 0c 0104 0003 612f2b 01 0001 23 00"
+    match read(old, Mqtt311)
+        SubscribePacket(s) =>
+            test.assert(s.packet_id == 260)
+            test.assert(list.len(s.subscriptions) == 2)
+            test.assert(s.subscriptions[0].filter == "a/+")
+            test.assert(s.subscriptions[0].qos == AtLeastOnce)
+            test.assert(s.subscriptions[1].filter == "#")
+        _                  => test.fail("0x82 is SUBSCRIBE")
+    test.assert(round_trips(old, Mqtt311))
+    // QoS 1, No Local, Retain As Published, Retain Handling 2, and a
+    // Subscription Identifier of 7.
+    let new = "82 09 0001 02 0b 07 0001 61 2d"
+    match read(new, Mqtt50)
+        SubscribePacket(s) =>
+            let sub = s.subscriptions[0]
+            test.assert(sub.no_local)
+            test.assert(sub.retain_as_published)
+            test.assert(sub.retain_handling == 2)
+            test.assert(s.properties[0].value == PropVarInt(7))
+        _                  => test.fail("0x82 is SUBSCRIBE")
+    test.assert(round_trips(new, Mqtt50))
+
+@test
+fn test_suback_unsubscribe_and_unsuback() [io]
+    test.assert(round_trips("90 04 0104 01 80", Mqtt311))
+    test.assert(round_trips("90 04 0001 00 02", Mqtt50))
+    let unsub = "a2 0a 0002 0003 612f62 0001 63"
+    match read(unsub, Mqtt311)
+        UnsubscribePacket(u) =>
+            test.assert(list.len(u.filters) == 2)
+            test.assert(u.filters[1] == "c")
+        _                    => test.fail("0xA2 is UNSUBSCRIBE")
+    test.assert(round_trips(unsub, Mqtt311))
+    test.assert(round_trips("a2 06 0002 00 0001 61", Mqtt50))
+    match read("b0 02 0005", Mqtt311)
+        UnsubAckPacket(a) => test.assert(list.len(a.reasons) == 0)
+        _                 => test.fail("0xB0 is UNSUBACK")
+    test.assert(round_trips("b0 02 0005", Mqtt311))
+    match read("b0 05 0005 00 00 11", Mqtt50)
+        UnsubAckPacket(a) =>
+            test.assert(list.len(a.reasons) == 2)
+            test.assert(a.reasons[1].code == 0x11)
+        _                 => test.fail("0xB0 is UNSUBACK")
+    test.assert(round_trips("b0 05 0005 00 00 11", Mqtt50))
+
+@test
+fn test_ping_disconnect_and_auth() [io]
+    test.assert(round_trips("c0 00", Mqtt311))
+    test.assert(round_trips("d0 00", Mqtt311))
+    test.assert(round_trips("e0 00", Mqtt311))
+    test.assert(round_trips("e0 00", Mqtt50))
+    match read("e0 01 8e", Mqtt50)
+        DisconnectPacket(d) => test.assert(d.reason.code == 0x8E)
+        _                   => test.fail("0xE0 is DISCONNECT")
+    test.assert(round_trips("e0 01 8e", Mqtt50))
+    test.assert(round_trips("e0 07 04 05 11 00000000", Mqtt50))
+    test.assert(round_trips("f0 00", Mqtt50))
+    match read("f0 08 18 06 15 0003 616263", Mqtt50)
+        AuthPacket(a) =>
+            test.assert(a.reason.code == 0x18)
+            test.assert(a.properties[0].value == PropText("abc"))
+        _             => test.fail("0xF0 is AUTH")
+    test.assert(round_trips("f0 08 18 06 15 0003 616263", Mqtt50))
+
+@test
+fn test_every_property_shape_round_trips() [io]
+    // A CONNACK carries the most property kinds of any packet: a byte,
+    // two bytes, four bytes, text, binary and a user property.
+    let props = [
+        MqttProperty { id: 0x24, value: PropByte(1) },
+        MqttProperty { id: 0x21, value: PropTwoByte(20) },
+        MqttProperty { id: 0x27, value: PropFourByte(1024) },
+        MqttProperty { id: 0x12, value: PropText("id-7") },
+        MqttProperty { id: 0x16, value: PropBinary([0x01 as u8, 0x02 as u8]) },
+        MqttProperty { id: 0x26, value: PropPair("k", "v") }]
+    let ack = MqttConnAck { session_present: true, reason: MqttReasonCode { code: 0 }, properties: props }
+    match mqttwrite.encode(ConnAckPacket(ack), Mqtt50)
+        Err(e)   => test.fail(e.message())
+        Ok(wire) =>
+            match mqttread.decode(wire, Mqtt50, mqttread.default_limits())
+                Ok(ConnAckPacket(back)) =>
+                    test.assert(list.len(back.properties) == 6)
+                    test.assert(back.properties[5].value == PropPair("k", "v"))
+                    test.assert(back.session_present)
+                _                       => test.fail("the CONNACK reads back")
+
+@test
+fn test_a_stream_of_mixed_packets_reads_back_in_order() [io]
+    let stream = list.concat(hex("30 11 0001 78 0b 03 0001 74 26 0001 61 0001 62 6869"),
+                             list.concat(hex("40 03 000a 10"), hex("c0 00")))
+    var r = mqttread.reader(Mqtt50, mqttread.default_limits())
+    var kinds: [MqttPacketKind] = []
+    for b in stream
+        let step = mqttread.feed_byte(r, b as Int)!
+        r = step.reader
+        if let Some(p) = step.packet
+            kinds = list.push(kinds, mqttpkt.packet_kind(p))
+    test.assert(list.len(kinds) == 3)
+    test.assert(kinds[0] == Publish)
+    test.assert(kinds[1] == PubAck)
+    test.assert(kinds[2] == PingReq)
+    test.assert(mqttread.offset(r) == list.len(stream))

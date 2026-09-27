@@ -1,0 +1,406 @@
+// tests/refusals_tests.nv — every refusal, raised by the input that
+// should raise it.
+//
+// A decode refusal is checked with the value it carries, because the
+// offset and the packet kind are what a person reading a log acts on.
+// An encode refusal is checked the same way.  The reader's refusals,
+// the drain over a failing source and the UTF-8 rules close the file.
+
+use std.test
+use std.str
+use mqttread
+use mqttdrain
+use mqttwrite
+use mqttwire
+use mqtttopic
+
+fn nibble(c: Int) -> Int
+    if c >= '0' and c <= '9'
+        return c - '0'
+    if c >= 'a' and c <= 'f'
+        return c - 'a' + 10
+    -1
+
+fn hex(s: Str) -> [u8]
+    var out: [u8] = []
+    var high = -1
+    for i in 0..str.len(s)
+        let v = nibble(str.byte_at_or(s, i, 0))
+        if v >= 0
+            if high < 0
+                high = v
+            else
+                out = list.push(out, (high * 16 + v) as u8)
+                high = -1
+    out
+
+// The refusal a vector decodes to, as its message, or "decoded".
+fn refusal(v: Str, version: MqttVersion) -> Str
+    match mqttread.decode(hex(v), version, mqttread.default_limits())
+        Ok(_)  => "decoded"
+        Err(e) => e.message()
+
+// The refusal an encode answers, as its message, or "encoded".
+fn encode_refusal(p: MqttPacket, version: MqttVersion) -> Str
+    match mqttwrite.encode(p, version)
+        Ok(_)  => "encoded"
+        Err(e) => e.message()
+
+fn ok_reason() -> MqttReasonCode
+    MqttReasonCode { code: 0 }
+
+fn a_publish(topic: Str, qos: MqttQos, id: ?Int) -> MqttPublish
+    MqttPublish { topic: topic, packet_id: id, qos: qos, retain: false, dup: false,
+                  payload: [], properties: [] }
+
+fn prop(id: Int, value: MqttPropertyValue) -> MqttProperty
+    MqttProperty { id: id, value: value }
+
+@test
+fn test_the_fixed_header_refusals() [io]
+    test.case("too short, too long a length, a length that lies")
+    test.assert(refusal("c0", Mqtt311) == "the bytes end at 1 and the field needs 2")
+    test.assert(refusal("c0 80 80 80 80 01", Mqtt311) == "the variable byte integer at 1 has a fifth byte")
+    test.assert(refusal("c0 01", Mqtt311) == "the remaining length says 1 and 0 bytes follow")
+    test.assert(refusal("c0 80", Mqtt311) == "the bytes end at 2 and the field needs 3")
+
+    test.case("a reserved type, AUTH on 3.1.1, and flags the specification fixes")
+    test.assert(refusal("00 00", Mqtt311) == "packet type 0 is reserved")
+    test.assert(refusal("f0 00", Mqtt311) == "AUTH does not exist in MQTT 3.1.1")
+    test.assert(refusal("c1 00", Mqtt311) == "the flags 1 are not legal in PINGREQ")
+    test.assert(refusal("60 02 000a", Mqtt311) == "the flags 0 are not legal in PUBREL")
+    test.assert(refusal("36 03 0001 61", Mqtt311) == "the QoS value 3 at 0 is not legal")
+    test.assert(refusal("38 03 0001 61", Mqtt311) == "PUBLISH at QoS 0 has its DUP flag set")
+
+    test.case("a packet past the limit")
+    let tiny = MqttLimits { max_packet: 3, max_properties: 4 }
+    match mqttread.decode(hex("40 02 000a"), Mqtt311, tiny)
+        Ok(_)  => test.fail("four bytes is past a cap of three")
+        Err(e) => test.assert(e.message() == "the packet is 4 bytes and the limit is 3")
+
+@test
+fn test_the_connect_refusals() [io]
+    test.case("the protocol name and level")
+    test.assert(refusal("10 0c 0006 4d5149736470 03 02 003c", Mqtt311) == "the protocol name is 'MQIsdp', not 'MQTT'")
+    test.assert(refusal("10 0c 0004 4d515454 03 02 003c 0000", Mqtt311) == "protocol level 3 is neither 4 nor 5")
+    test.assert(refusal("10 08 0004 4d515454 04 02", Mqtt311) == "the bytes end at 10 and the field needs 12")
+
+    test.case("the Connect Flags byte")
+    test.assert(refusal("10 0d 0004 4d515454 04 03 003c 0001 63", Mqtt311) == "the flags 3 are not legal in CONNECT")
+    test.assert(refusal("10 0d 0004 4d515454 04 0a 003c 0001 63", Mqtt311) == "the flags 10 are not legal in CONNECT")
+    test.assert(refusal("10 0d 0004 4d515454 04 42 003c 0001 63", Mqtt311) == "the flags 66 are not legal in CONNECT")
+    test.assert(refusal("10 0d 0004 4d515454 04 1e 003c 0001 63", Mqtt311) == "the QoS value 3 at 9 is not legal")
+
+    test.case("a will topic with a wildcard, and bytes left over")
+    test.assert(refusal("10 13 0004 4d515454 04 06 003c 0001 63 0001 23 0001 78", Mqtt311) == "the topic at 15 is not legal: a topic name has a wildcard at 0")
+    test.assert(refusal("10 0e 0004 4d515454 04 02 003c 0001 63 00", Mqtt311) == "CONNECT has 1 bytes left over")
+
+    test.case("a 5.0 password without a user name is legal")
+    test.assert(refusal("10 11 0004 4d515454 05 42 003c 00 0001 63 0001 70", Mqtt311) == "decoded")
+
+@test
+fn test_the_connack_and_publish_refusals() [io]
+    test.assert(refusal("20 02 02 00", Mqtt311) == "the flags 2 are not legal in CONNACK")
+    test.case("a missing and a zero packet identifier")
+    test.assert(refusal("32 04 0001 61 00", Mqtt311) == "PUBLISH has no packet identifier")
+    test.assert(refusal("32 05 0001 61 0000", Mqtt311) == "PUBLISH has packet identifier 0")
+    test.assert(refusal("40 00", Mqtt311) == "PUBACK has no packet identifier")
+    test.assert(refusal("40 02 0000", Mqtt311) == "PUBACK has packet identifier 0")
+    test.assert(refusal("40 03 000a 00", Mqtt311) == "PUBACK has 1 bytes left over")
+
+    test.case("a topic that is not UTF-8, that overruns, or holds a wildcard")
+    test.assert(refusal("30 04 0002 c328", Mqtt311) == "the string at 4 is not legal UTF-8")
+    test.assert(refusal("30 03 0005 61", Mqtt311) == "the string at 2 declares 5 bytes, past the end of the packet")
+    test.assert(refusal("30 05 0003 612f2b", Mqtt311) == "the topic at 2 is not legal: a topic name has a wildcard at 2")
+    test.assert(refusal("30 03 0000 00", Mqtt50) == "the topic at 2 is not legal: it is empty")
+
+@test
+fn test_the_property_refusals() [io]
+    test.assert(refusal("30 06 0001 61 02 7700", Mqtt50) == "property 119 at 6 is not assigned")
+    test.assert(refusal("30 0c 0001 61 08 03 0001 74 03 0001 74", Mqtt50) == "property 3 at 10 appears twice")
+    test.assert(refusal("30 07 0001 61 03 13 0005", Mqtt50) == "property 19 is not allowed in PUBLISH")
+    test.assert(refusal("30 04 0001 61 05", Mqtt50) == "the bytes end at 6 and the field needs 11")
+    test.assert(refusal("30 08 0001 61 80 80 80 80 01", Mqtt50) == "the variable byte integer at 5 has a fifth byte")
+    test.assert(refusal("30 04 0001 61 80", Mqtt50) == "the bytes end at 6 and the field needs 7")
+    test.case("a value that runs past its section, and past the packet")
+    test.assert(refusal("30 09 0001 61 02 02 0000 0000", Mqtt50) == "the bytes end at 8 and the field needs 11")
+    test.assert(refusal("30 06 0001 61 02 0200", Mqtt50) == "the bytes end at 8 and the field needs 11")
+    test.assert(refusal("30 07 0001 61 03 0b 8080", Mqtt50) == "the bytes end at 9 and the field needs 10")
+    test.assert(refusal("30 0a 0001 61 06 0b 80 80 80 80 01", Mqtt50) == "the variable byte integer at 7 has a fifth byte")
+    test.assert(refusal("30 06 0001 61 02 03 00", Mqtt50) == "the bytes end at 8 and the field needs 9")
+
+    test.case("more properties than the limit")
+    let few = MqttLimits { max_packet: 1024, max_properties: 1 }
+    match mqttread.decode(hex("30 12 0001 61 0e 26 0001 61 0001 62 26 0001 63 0001 64"), Mqtt50, few)
+        Ok(_)  => test.fail("two properties is past a cap of one")
+        Err(e) => test.assert(e.message() == "the packet carries 2 properties and the limit is 1")
+
+@test
+fn test_the_subscription_refusals() [io]
+    test.assert(refusal("82 02 0001", Mqtt311) == "SUBSCRIBE lists nothing")
+    test.assert(refusal("90 02 0001", Mqtt311) == "SUBACK lists nothing")
+    test.assert(refusal("a2 02 0001", Mqtt311) == "UNSUBSCRIBE lists nothing")
+    test.assert(refusal("82 08 0001 0003 612f23 04", Mqtt311) == "the QoS value 4 at 9 is not legal")
+    test.assert(refusal("82 08 0001 0003 612f23 03", Mqtt311) == "the QoS value 3 at 9 is not legal")
+    test.assert(refusal("82 09 0001 00 0003 612f23 30", Mqtt50) == "the QoS value 48 at 10 is not legal")
+    test.assert(refusal("82 09 0001 00 0003 612f23 40", Mqtt50) == "the QoS value 64 at 10 is not legal")
+    test.assert(refusal("82 07 0001 0003 612f23", Mqtt311) == "the bytes end at 9 and the field needs 10")
+    test.assert(refusal("82 0a 0001 0005 612f232f62 00", Mqtt311) == "the topic at 4 is not legal: the # at 2 is not the last level")
+    test.assert(refusal("82 0f 0001 000a 2473686172652f672f61 00", Mqtt311) == "the topic at 4 is not legal: MQTT 3.1.1 has no shared subscriptions")
+    test.assert(refusal("82 10 0001 00 000a 2473686172652f672f61 00", Mqtt50) == "decoded")
+    test.assert(refusal("a2 06 0001 0002 612b", Mqtt311) == "the topic at 4 is not legal: the wildcard at 1 shares its level")
+    test.assert(refusal("b0 03 0001 00", Mqtt311) == "UNSUBACK has 1 bytes left over")
+    test.assert(refusal("c0 01 00", Mqtt311) == "PINGREQ has 1 bytes left over")
+    test.assert(refusal("e0 01 00", Mqtt311) == "DISCONNECT has 1 bytes left over")
+    test.assert(refusal("e0 03 00 00 00", Mqtt50) == "DISCONNECT has 1 bytes left over")
+
+@test
+fn test_the_encode_refusals_for_publish_and_packet_identifiers() [io]
+    test.assert(encode_refusal(PublishPacket(a_publish("a/#", AtMostOnce, None)), Mqtt311) == "the topic is not legal: a topic name has a wildcard at 2")
+    test.assert(encode_refusal(PublishPacket(a_publish("a", AtLeastOnce, None)), Mqtt311) == "PUBLISH needs a packet identifier")
+    test.assert(encode_refusal(PublishPacket(a_publish("a", AtMostOnce, Some(1))), Mqtt311) == "PUBLISH at QoS 0 takes no packet identifier")
+    test.assert(encode_refusal(PublishPacket(a_publish("a", AtLeastOnce, Some(70000))), Mqtt311) == "PUBLISH needs a packet identifier from 1 to 65535")
+    let dup = MqttPublish { topic: "a",
+        packet_id: None,
+        qos: AtMostOnce,
+        retain: false,
+        dup: true,
+        payload: [],
+        properties: [] }
+    test.assert(encode_refusal(PublishPacket(dup), Mqtt311) == "PUBLISH at QoS 0 cannot set DUP")
+    let ack = MqttAck { packet_id: 0, reason: ok_reason(), properties: [] }
+    test.assert(encode_refusal(PubAckPacket(ack), Mqtt311) == "PUBACK needs a packet identifier from 1 to 65535")
+
+    test.case("the constructors")
+    match mqttwrite.publish("a", [], AtLeastOnce, false, Some(0))
+        Ok(_)  => test.fail("0 is not a packet identifier")
+        Err(e) => test.assert(e.message() == "PUBLISH needs a packet identifier from 1 to 65535")
+    match mqttwrite.publish("a", [], AtMostOnce, false, Some(5))
+        Ok(p)  => test.assert(p.packet_id == None)
+        Err(_) => test.fail("the identifier is ignored at QoS 0")
+    match mqttwrite.publish("a", [], ExactlyOnce, false, Some(5))
+        Ok(p)  => test.assert(p.packet_id == Some(5))
+        Err(_) => test.fail("QoS 2 with an identifier is ordinary")
+    match mqttwrite.subscribe(0, "a", AtMostOnce)
+        Ok(_)  => test.fail("0 is not a packet identifier")
+        Err(e) => test.assert(e.message() == "SUBSCRIBE needs a packet identifier from 1 to 65535")
+    match mqttwrite.subscribe(1, "a/#/b", AtMostOnce)
+        Ok(_)  => test.fail("# must be the last level")
+        Err(e) => test.assert(e.message() == "the topic is not legal: the # at 2 is not the last level")
+    match mqttwrite.connect(Mqtt311, str.repeat("a", 65536), 60, true)
+        Ok(_)  => test.fail("the prefix holds 65,535 bytes")
+        Err(e) => test.assert(e.message() == "a string of 65536 bytes cannot be written")
+
+@test
+fn test_the_encode_refusals_for_version_fields() [io]
+    let with_props = MqttPublish { topic: "a", packet_id: None, qos: AtMostOnce, retain: false, dup: false,
+                                   payload: [], properties: [prop(0x03, PropText("t"))] }
+    test.assert(encode_refusal(PublishPacket(with_props), Mqtt311) == "properties does not exist in MQTT 3.1.1")
+    let reasoned = MqttAck { packet_id: 1, reason: MqttReasonCode { code: 0x80 }, properties: [] }
+    test.assert(encode_refusal(PubAckPacket(reasoned), Mqtt311) == "a reason code does not exist in MQTT 3.1.1")
+    let opts = MqttSubscription { filter: "a",
+        qos: AtMostOnce,
+        no_local: true,
+        retain_as_published: false,
+        retain_handling: 0 }
+    let sub = MqttSubscribe { packet_id: 1, subscriptions: [opts], properties: [] }
+    test.assert(encode_refusal(SubscribePacket(sub), Mqtt311) == "subscription options does not exist in MQTT 3.1.1")
+    let unsuback = MqttUnsubAck { packet_id: 1, reasons: [ok_reason()], properties: [] }
+    test.assert(encode_refusal(UnsubAckPacket(unsuback), Mqtt311) == "reason codes does not exist in MQTT 3.1.1")
+    let shared = MqttSubscription { filter: "\$share/g/a",
+        qos: AtMostOnce,
+        no_local: false,
+        retain_as_published: false,
+        retain_handling: 0 }
+    test.assert(encode_refusal(SubscribePacket(MqttSubscribe { packet_id: 1, subscriptions: [shared], properties: [] }),
+        Mqtt311) == "the topic is not legal: MQTT 3.1.1 has no shared subscriptions")
+    let rh = MqttSubscription { filter: "a",
+        qos: AtMostOnce,
+        no_local: false,
+        retain_as_published: false,
+        retain_handling: 3 }
+    test.assert(encode_refusal(SubscribePacket(MqttSubscribe { packet_id: 1, subscriptions: [rh], properties: [] }), Mqtt50) == "retain handling 3 is not 0, 1 or 2")
+    test.assert(encode_refusal(UnsubscribePacket(MqttUnsubscribe { packet_id: 1, filters: [], properties: [] }), Mqtt50) == "UNSUBSCRIBE lists nothing")
+    test.assert(encode_refusal(UnsubscribePacket(MqttUnsubscribe { packet_id: 1, filters: ["a+"], properties: [] }), Mqtt50) == "the topic is not legal: the wildcard at 1 shares its level")
+    test.assert(encode_refusal(SubAckPacket(MqttSubAck { packet_id: 1, reasons: [], properties: [] }), Mqtt50) == "SUBACK lists nothing")
+    let bye = MqttDisconnect { reason: MqttReasonCode { code: 0x8E }, properties: [] }
+    test.assert(encode_refusal(DisconnectPacket(bye), Mqtt311) == "a reason code does not exist in MQTT 3.1.1")
+
+    test.case("a CONNECT for the other version, a lone password, will properties")
+    match mqttwrite.connect(Mqtt50, "c", 60, true)
+        Err(_) => test.fail("that is an ordinary CONNECT")
+        Ok(c)  =>
+            test.assert(encode_refusal(ConnectPacket(c), Mqtt311) == "a CONNECT for the other version does not exist in MQTT 3.1.1")
+    let lone = MqttConnect { version: Mqtt311, client_id: "c", clean_start: true, keep_alive: 0,
+                             username: None, password: Some([0x01 as u8]), will: None, properties: [] }
+    test.assert(encode_refusal(ConnectPacket(lone), Mqtt311) == "a password without a user name does not exist in MQTT 3.1.1")
+    let will = MqttWill { topic: "w", payload: [], qos: AtMostOnce, retain: false,
+                          properties: [prop(0x18, PropFourByte(5))] }
+    let with_will = MqttConnect { version: Mqtt311, client_id: "c", clean_start: true, keep_alive: 0,
+                                  username: None, password: None, will: Some(will), properties: [] }
+    test.assert(encode_refusal(ConnectPacket(with_will), Mqtt311) == "properties does not exist in MQTT 3.1.1")
+
+@test
+fn test_the_encode_refusals_for_properties() [io]
+    test.assert(encode_refusal(PublishPacket(MqttPublish { topic: "a",
+        packet_id: None,
+        qos: AtMostOnce,
+        retain: false,
+        dup: false,
+        payload: [],
+        properties: [prop(0x77, PropByte(1))] }),
+    Mqtt50) == "property 119 cannot be written in PUBLISH")
+    test.assert(encode_refusal(PublishPacket(MqttPublish { topic: "a",
+        packet_id: None,
+        qos: AtMostOnce,
+        retain: false,
+        dup: false,
+        payload: [],
+        properties: [prop(0x02, PropText("x"))] }),
+    Mqtt50) == "property 2 cannot be written in PUBLISH")
+    test.assert(encode_refusal(PublishPacket(MqttPublish { topic: "a",
+        packet_id: None,
+        qos: AtMostOnce,
+        retain: false,
+        dup: false,
+        payload: [],
+        properties: [prop(0x13, PropTwoByte(1))] }),
+    Mqtt50) == "property 19 cannot be written in PUBLISH")
+    test.assert(encode_refusal(PublishPacket(MqttPublish { topic: "a",
+        packet_id: None,
+        qos: AtMostOnce,
+        retain: false,
+        dup: false,
+        payload: [],
+        properties: [prop(0x03, PropText("t")), prop(0x03, PropText("u"))] }),
+    Mqtt50) == "property 3 may appear only once")
+    test.assert(encode_refusal(PublishPacket(MqttPublish { topic: "a",
+        packet_id: None,
+        qos: AtMostOnce,
+        retain: false,
+        dup: false,
+        payload: [],
+        properties: [prop(0x0B, PropVarInt(268435456))] }),
+    Mqtt50) == "268435456 has no variable byte integer encoding")
+    let big: [u8] = list.map(0..65536, i => 0x00 as u8)
+    test.assert(encode_refusal(PublishPacket(MqttPublish { topic: "a",
+        packet_id: None,
+        qos: AtMostOnce,
+        retain: false,
+        dup: false,
+        payload: [],
+        properties: [prop(0x09, PropBinary(big))] }),
+    Mqtt50) == "a string of 65536 bytes cannot be written")
+    let will = MqttWill { topic: "w",
+        payload: [],
+        qos: AtMostOnce,
+        retain: false,
+        properties: [prop(0x11, PropFourByte(5))] }
+    let c = MqttConnect { version: Mqtt50, client_id: "c", clean_start: true, keep_alive: 0,
+                          username: None, password: None, will: Some(will), properties: [] }
+    test.assert(encode_refusal(ConnectPacket(c), Mqtt50) == "property 17 cannot be written in CONNECT")
+    test.case("a header over a length with no encoding")
+    match mqttwrite.fixed_header_bytes(PingReqPacket, mqttwire.VARINT_MAX + 1)
+        Ok(_)  => test.fail("that length has no encoding")
+        Err(e) => test.assert(e.message() == "a packet of 268435456 bytes has no encoding")
+    match mqttwrite.encoded_len(PublishPacket(a_publish("a/+", AtMostOnce, None)), Mqtt311)
+        Ok(_)  => test.fail("a wildcard in a name")
+        Err(_) => test.assert(true)
+
+@test
+fn test_the_reader_refusals_and_its_early_size_check() [io]
+    let r = mqttread.reader(Mqtt311, MqttLimits { max_packet: 16, max_properties: 4 })
+    test.case("a reserved first byte and a fifth length byte")
+    match mqttread.feed(r, hex("00 00"))
+        Ok(_)  => test.fail("type 0 is reserved")
+        Err(e) => test.assert(e.message() == "packet type 0 is reserved")
+    match mqttread.feed(r, hex("30 80 80 80 80"))
+        Ok(_)  => test.fail("five length bytes")
+        Err(e) => test.assert(e.message() == "the variable byte integer at 1 has a fifth byte")
+    test.case("a declared length past the limit is refused before the body arrives")
+    match mqttread.feed(r, hex("30 7f"))
+        Ok(_)  => test.fail("129 bytes is past a cap of 16")
+        Err(e) => test.assert(e.message() == "the packet is 129 bytes and the limit is 16")
+    test.case("and a length prefix still arriving is not")
+    match mqttread.feed(r, hex("30 80"))
+        Ok(step) => test.assert(step.packet == None)
+        Err(_)   => test.fail("the length has not all arrived")
+    match mqttread.scan(hex("30 80 80 80 80"))
+        BadLength(at) => test.assert(at == 1)
+        _             => test.fail("five length bytes")
+    match mqttread.scan([])
+        NeedMore => test.assert(true)
+        _        => test.fail("nothing is a prefix")
+    match mqttread.scan(hex("30 05 00"))
+        NeedMore => test.assert(true)
+        _        => test.fail("five bytes were promised and one came")
+    test.case("protocol_level_of says None for what is not a CONNECT")
+    test.assert(mqttread.protocol_level_of(hex("c0 00")) == None)
+    test.assert(mqttread.protocol_level_of(hex("10 80")) == None)
+    test.assert(mqttread.protocol_level_of(hex("10 0a 0004 4d51")) == None)
+    test.assert(mqttread.protocol_level_of(hex("10 0a 0006 4d5149736470 03")) == None)
+    test.assert(mqttread.protocol_level_of(hex("10")) == None)
+
+@test
+fn test_drain_reads_every_packet_and_reports_a_failing_source() [io]
+    let src = Buffer.from_bytes(list.concat(hex("c0 00 d0 00"), hex("40 02 000a e0")))
+    let r = mqttread.reader(Mqtt311, mqttread.default_limits())
+    match mqttdrain.drain(r, src)
+        Err(e) => test.fail(e.message())
+        Ok(d)  =>
+            test.assert(list.len(d.packets) == 3)
+            test.assert(mqttread.pending_len(d.reader) == 1)
+    src.drop()
+    let closed = Buffer.from_bytes(hex("c0 00"))
+    closed.drop()
+    match mqttdrain.drain(r, closed)
+        Ok(_)  => test.fail("a closed source fails")
+        Err(e) => test.assert(str.starts_with(e.message(), "the source failed: "))
+
+@test
+fn test_utf8_is_checked_to_rfc_3629() [io]
+    test.case("well formed, in every width")
+    test.assert(mqttwire.utf8_fault(hex("61 c3a9 e282ac f09f9880"), 0, 10) == -1)
+    test.assert(mqttwire.utf8_fault(hex("e0a080 ed9fbf ee8080 f0908080 f1808080 f48fbfbf"), 0, 21) == -1)
+    test.case("and each way to be malformed")
+    test.assert(mqttwire.utf8_fault(hex("00"), 0, 1) == 0)
+    test.assert(mqttwire.utf8_fault(hex("61 80"), 0, 2) == 1)
+    test.assert(mqttwire.utf8_fault(hex("c0 80"), 0, 2) == 0)
+    test.assert(mqttwire.utf8_fault(hex("e0 80 80"), 0, 3) == 0)
+    test.assert(mqttwire.utf8_fault(hex("ed a0 80"), 0, 3) == 0)
+    test.assert(mqttwire.utf8_fault(hex("f0 80 80 80"), 0, 4) == 0)
+    test.assert(mqttwire.utf8_fault(hex("f4 90 80 80"), 0, 4) == 0)
+    test.assert(mqttwire.utf8_fault(hex("f5 80 80 80"), 0, 4) == 0)
+    test.assert(mqttwire.utf8_fault(hex("e2 82"), 0, 2) == 0)
+    test.assert(mqttwire.utf8_fault(hex("e2 82 41"), 0, 3) == 0)
+    test.case("str_bytes and text_of are inverses")
+    let raw = mqttwire.str_bytes("héllo")
+    test.assert(list.len(raw) == 6)
+    test.assert(mqttwire.text_of(raw, 0, list.len(raw)) == "héllo")
+    test.assert(mqttwire.text_of(raw, 2, 2) == "")
+    test.case("decode_string refuses a missing length")
+    match mqttwire.decode_string(hex("00"), 0)
+        Ok(_)  => test.fail("one byte is not a length")
+        Err(e) => test.assert(e.message() == "the bytes end at 1 and the field needs 2")
+    test.assert(not mqttwire.is_valid_mqtt_string(mqttwire.text_of(hex("ed a0 80"), 0, 3)))
+    match mqttwire.encode_string(mqttwire.text_of(hex("ed a0 80"), 0, 3))
+        Ok(_)  => test.fail("a surrogate cannot be written")
+        Err(e) => test.assert(e.message() == "a string of 3 bytes cannot be written")
+
+@test
+fn test_every_topic_fault_is_found() [io]
+    test.assert(mqtttopic.topic_name_fault(mqttwire.text_of(hex("61 00 62"), 0, 3)) == Some(NulInTopic(1)))
+    test.assert(mqtttopic.topic_name_fault(mqttwire.text_of(hex("61 ff"), 0, 2)) == Some(BadUtf8Topic(1)))
+    test.assert(mqtttopic.topic_filter_fault("") == Some(EmptyTopic))
+    test.assert(mqtttopic.topic_filter_fault(str.repeat("a", 65536)) == Some(TopicTooLong(65536)))
+    test.assert(mqtttopic.topic_filter_fault(mqttwire.text_of(hex("61 00"), 0, 2)) == Some(NulInTopic(1)))
+    test.assert(mqtttopic.topic_filter_fault(mqttwire.text_of(hex("61 ff"), 0, 2)) == Some(BadUtf8Topic(1)))
+    test.assert(mqtttopic.topic_filter_fault("\$share/g") == Some(EmptyTopic))
+    test.assert(mqtttopic.topic_filter_fault("\$share/g/") == Some(EmptyTopic))
+    test.assert(mqtttopic.topic_filter_fault("\$share/g/+/x") == None)
+    test.assert(mqtttopic.topic_filter_fault("\$share/g/a+") == Some(WildcardNotWholeLevel(10)))
+    test.assert(mqtttopic.share_group("\$share/g") == Some("g"))
+    test.assert(mqtttopic.share_filter("\$share/g") == None)
+    test.assert(mqtttopic.share_filter("sport/#") == None)
+    test.assert(not mqtttopic.matches("sport/tennis/x", "sport/tennis"))
+    test.assert(not mqtttopic.matches("sport/tennis", "sport/tenpin"))
