@@ -4,6 +4,45 @@ Every published version, newest first. This file is on the publish
 allow-list, so it travels with the package: it is the only thing a
 consumer deciding whether to upgrade can read.
 
+## 0.1.0 — 2026-09-27
+
+First implementation of the interface published as 0.0.1.
+
+- Every function has a body: the variable byte integer and MQTT's
+  UTF-8 string, topic validation and the matching rule, every control
+  packet of MQTT 3.1.1 and 5.0 read and written, the property and
+  reason-code tables of MQTT 5.0, the reader and the constructors.
+- Breaking: `drain` and `MqttDrained` move from `mqttread` to a new
+  module, `mqttdrain`.  `drain` binds the standard library's `Read`
+  trait, which a device build does not have, and the move lets every
+  other module build for a device.  Write `mqttdrain.drain(r, src)`.
+- Breaking: `MqttScan` gains `BadLength(at)`, for a remaining length
+  with a fifth continuation byte.  A `match` over `MqttScan` needs the
+  new arm.
+- Breaking: `MqttDecodeError` gains `TooManyProperties(count, cap)`,
+  for a property section past the reader's `max_properties`, and
+  `SourceReadFailed(detail)`, for a source `drain` could not read.
+  `MqttEncodeError` gains `DupOnQos0ToWrite`,
+  `PropertyNotAllowedToWrite(id, kind)` and
+  `DuplicatePropertyToWrite(id)`, so the encoder refuses what the
+  reader refuses.  A `match` over either type needs the new arms.
+- `mqttpkt` gains `REASON_MALFORMED_PACKET` (0x81),
+  `PROP_WILL_DELAY_INTERVAL` (0x18) and `will_property_allowed`.
+  `mqttwire` gains `str_bytes`, `text_of` and `utf8_fault`, and
+  `mqtterr` gains `kind_name` and `fault_text`.
+- `kind_of(15)` is AUTH rather than `None`, because type 15 is AUTH in
+  MQTT 5.0; `scan` refuses only type 0.
+- `disconnect_reason` answers `REASON_MALFORMED_PACKET` for a packet
+  that could not be parsed and `REASON_SHARED_SUBSCRIPTIONS_NOT_SUPPORTED`
+  for a shared subscription on 3.1.1.
+- Every module but `mqttdrain` is `@tier(rt)` and builds for
+  `--target=nrf52-qemu`; `tests/embedded_probe.nv` checks six answers
+  on the device.
+- Four new suites: every packet byte for byte, every refusal, the
+  specification's tables, and properties over generated packets.
+  `tests/coverage.sh` measures line coverage over `src/`.
+- The toolchain floor is 0.13.0.
+
 ## 0.0.3 — 2026-09-15
 
 README rewritten to the package README style guide (docs/writing-a-readme.md); no change to the interface.

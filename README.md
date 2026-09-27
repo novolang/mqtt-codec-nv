@@ -12,12 +12,6 @@ brings the packet layer of both to novo-lang, with no socket underneath.
 [mqtt-nv](https://novo-lang.org/packages/mqtt-nv) is the client that runs
 on it.
 
-**Status: NOT IMPLEMENTED — interface only.** Every function is declared
-with its full signature, but every body is a `todo()` that panics when
-called. The package is published so its design can be reviewed and
-depended on before it is implemented. Version 0.1.0 will be the first
-working release.
-
 ## What MQTT is
 
 MQTT carries application messages between clients through a server,
@@ -93,11 +87,12 @@ The numbers and limits every packet is measured against are these.
 | Failure reason code | 0x80 and above | section 2.4 |
 | Topic name and topic filter | 1 to 65,535 bytes | section 4.7.3 |
 
-This package performs no input or output. It opens no socket, keeps no
-session, answers no PINGREQ and consults no clock. Every function is
-arithmetic over bytes the caller already holds, so the same code runs in
-a broker on a server, in a client on a laptop, and on a microcontroller
-reading a serial link.
+This package opens no socket, keeps no session, answers no PINGREQ and
+consults no clock. Every function but one is arithmetic over bytes the
+caller already holds, so the same code runs in a broker on a server, in
+a client on a laptop, and on a microcontroller reading a serial link.
+The one exception, `mqttdrain.drain`, reads from a source the caller
+hands it and costs whatever that source costs.
 
 ## Install
 
@@ -123,6 +118,7 @@ fn main() [io]
         NeedMore        => println("the packet has not all arrived")
         BadFirstByte(b) => println("no such packet type: ${b}")
         Complete(n)     => println("${n} bytes are one packet")
+        BadLength(at)   => println("the length at byte ${at} has no end")
 
     // Read those bytes as a packet, at the version this connection speaks.
     match mqttread.decode(buf, Mqtt50, mqttread.default_limits())
@@ -137,10 +133,7 @@ fn main() [io]
                 _ => println("some other packet")
 ```
 
-Build and test with `novo pkg build` and `novo test`. Today `novo test`
-fails on purpose: every test reaches a
-`not implemented: mqtt-codec-nv.<module>.<fn>` panic. The tests are the
-specification the implementation will have to satisfy.
+The program prints `2 bytes are one packet` and `2 bytes to send`.
 
 ## What the package contains
 
@@ -150,6 +143,7 @@ specification the implementation will have to satisfy.
 | `mqtttopic` | Topic names, topic filters, the wildcard matching rule, and the shared-subscription prefix. |
 | `mqttpkt` | Every control packet as a typed value, the reason codes, the MQTT 5.0 properties, and the rules that say which packet carries what. |
 | `mqttread` | Reading: the framing arithmetic, a reader that takes bytes in any pieces and gives packets back, and a one-shot decode. |
+| `mqttdrain` | Reading from a stream until it is empty, through the standard library's `Read` trait. |
 | `mqttwrite` | Writing: a packet as bytes, the length without the bytes, and constructors for the packets a client sends most. |
 | `mqtterr` | Why a packet would not decode, why one would not encode, and the MQTT 5.0 reason code an endpoint answers a protocol error with. |
 
@@ -172,8 +166,8 @@ you with `feed`, then call `take` until it stops producing packets. Use
 it in any program that owns a socket, because a socket delivers a packet
 in two pieces as readily as in one. `feed_byte` is the same call for a
 caller holding one byte rather than a slice, which is the shape an
-interrupt handler has. `drain` reads from a source until it stops giving
-and hands back every packet at once.
+interrupt handler has. `mqttdrain.drain` reads from a source until it
+stops giving and hands back every packet at once.
 
 There are two ways to write. **`mqttwrite.encode` produces a whole
 packet.** `encode_body` produces the packet without its fixed header,
@@ -192,12 +186,14 @@ hand when you need a field those constructors do not take.
    `NeedMore` for a prefix, and `feed` answers a step whose `packet` is
    `None`. Both mean the caller keeps its bytes and comes back. An
    `MqttDecodeError` means something arrived complete and was wrong.
+   `scan` answers `BadFirstByte` for the reserved packet type 0 and
+   `BadLength` for a remaining length with a fifth byte.
    MQTT has no resynchronisation, because the stream carries no framing
    outside the packets themselves, so a caller that meets one closes the
    connection (section 4.13).
-2. **`feed` drains one packet per call.** A single read from a socket
+2. **`feed` takes one packet per call.** A single read from a socket
    can complete three packets. Call `take` in a loop until it answers
-   `None`, or call `drain`, which is that loop written once.
+   `None`, or call `mqttdrain.drain`, which is that loop written once.
 3. **The QoS decides the shape of a PUBLISH.** QoS 0 carries no packet
    identifier and its DUP flag is always 0. QoS 1 and QoS 2 carry an
    identifier from 1 to 65,535 (sections 2.2.1 and 3.3.1.2). Both
@@ -259,34 +255,46 @@ hand when you need a field those constructors do not take.
     the connection (section 4.13). `offset_of` gives the byte the
     refusal stopped at, or `-1` where the fault belongs to the whole
     packet rather than to a byte in it.
-14. **`drain` costs whatever its source costs.** It is the only function
-    in the package that declares an effect, and the effect is the one
-    its argument brings. Reading a `TcpStream` costs `[io, net]`, and
-    reading an in-memory buffer costs nothing.
+14. **`mqttdrain.drain` costs whatever its source costs.** It is the
+    only function in the package that declares an effect, and the effect
+    is the one its argument brings. Reading a `TcpStream` costs
+    `[io, net]`, and reading an in-memory buffer costs nothing. A source
+    that fails ends the drain with `SourceReadFailed`.
+15. **Numbers are written modulo their field's width.** A keep-alive, a
+    property value or a reason code larger than its field is not
+    refused; its low bytes are written. A packet identifier is the
+    exception: 0 and anything above 65,535 are refused.
+16. **A packet type of 15 is AUTH.** It exists in MQTT 5.0 only, and a
+    3.1.1 reader refuses it with `PacketNotInVersion`.
 
 ## Running on a microcontroller
 
-novo-lang lets a package state which of its modules can run on a device
-with no heap allocator, and the compiler checks that claim on every
-build. Here the claim covers the whole package. Every function is
-integer arithmetic over bytes the caller supplies, and the reader's
-state is a value the caller owns rather than a buffer this package
-hides. No function allocates anything the caller did not ask for.
+novo-lang lets a package state which of its modules can run on a
+microcontroller, and the compiler checks that claim on every build.
+Here the claim covers every module but `mqttdrain`, which reads through
+the standard library's `Read` trait and has no stream to read on a
+device.
+
+A packet is made of lists and records, so the codec needs the heap the
+device runtime provides. Every function in those modules is marked
+`@tier(rt)`, the tier that allows bounded allocation and refuses input,
+output and unbounded loops. A firmware function that calls the codec is
+`@tier(rt)` too.
 
 Two entry points exist for that path. `mqttread.embedded_limits()` is a
 1 KiB packet and 16 properties, which is what a part with 64 KiB of RAM
 can hold and what it should announce to the broker.
-`mqttread.feed_byte` takes one byte rather than a slice, so an interrupt
-handler on a serial link to a cellular module allocates nothing to hand
-a byte over.
+`mqttread.feed_byte` takes one byte rather than a slice, which is the
+shape an interrupt handler on a serial link has.
 
-The claim is not yet checked by a build. This release ships no probe
-program, and a device build does not succeed today: the compiler refuses
-a `Result` in a build for a device, because the `Error` trait that a
-`Result`'s error type must implement is not available there. Every
-refusal in this package is a `Result`, and the signatures keep it. The
-device build therefore waits on the toolchain rather than on this
-package.
+```bash
+novo build --target=nrf52-qemu src/main.nv
+```
+
+`tests/embedded_probe.nv` is that claim as a program. It builds a
+Cortex-M4 executable that reads a PUBLISH one byte at a time, matches
+its topic against filters, writes a PUBLISH and a SUBSCRIBE, and prints
+`PASS: mqtt-codec-embedded` when every answer holds.
 
 ## What is not included
 
@@ -307,8 +315,11 @@ package.
   refused with `UnsupportedProtocolLevel`.
 - **A broker.** A subscription index, retained message storage and a
   client table are not here. `mqtttopic.matches` is the predicate one
-  would be built on, and it depends on nothing else in this package for
-  that reason.
+  would be built on, and it depends on nothing but the string rules of
+  `mqttwire` for that reason.
+- **A codec that allocates nothing.** Every packet here is a list or a
+  boxed struct, so reading and writing both use the heap. A device with
+  no heap at all cannot use this package.
 
 ## Related packages
 
@@ -325,8 +336,9 @@ package.
   same shape for HTTP/1.1, for a program that carries both protocols on
   one listener.
 - `std.net` in the standard library is where the bytes come from and
-  where they go. The standard library's `Read` trait is what `drain`
-  binds, so any source it can read is a source this package can drain.
+  where they go. The standard library's `Read` trait is what
+  `mqttdrain.drain` binds, so any source it can read is a source this
+  package can drain.
 
 ## Tests
 
@@ -335,45 +347,30 @@ novo test tests/mqttwire_tests.nv      # 10 tests: the versions, QoS, the varint
 novo test tests/mqtttopic_tests.nv     # 14 tests: validation and the match rule
 novo test tests/mqttpkt_tests.nv       # 12 tests: the packets and the version rules
 novo test tests/mqttread_tests.nv      # 20 tests: framing, the reader, the writer
+novo test tests/packets_tests.nv       # 16 tests: every packet, byte for byte
+novo test tests/refusals_tests.nv      # 12 tests: every refusal and its value
+novo test tests/tables_tests.nv        # 8 tests: the property and reason-code tables
+novo test tests/roundtrip_tests.nv     # 3 properties over generated packets
+bash tests/coverage.sh                 # line coverage over src/
 ```
 
 The vectors are the OASIS specifications' own. The variable byte integer
 is asserted at the eight boundaries of section 1.5.5: 0, 127, 128,
 16,383, 16,384, 2,097,151, 2,097,152 and 268,435,455. The matching cases
-are section 4.7's own table, plus the four corners named above. The
-packet bytes are read against `mqttbytes`, the codec half of the Rust
-client `rumqttc`, which is this package's reference implementation. The
-suite also checks that each refusal is raised by the input that should
-raise it, and that `drain` over an in-memory buffer declares no effect,
-which the compiler decides before the run starts.
+are section 4.7's own table, plus the four corners named above.
 
-The tests compile today and fail at run, each on the
-`not implemented: mqtt-codec-nv.<module>.<fn>` panic that is its body.
-That is the expected state of an interface release. They turn green one
-at a time as bodies land.
-
-## Implementation status
-
-| Item | Implemented |
-| --- | --- |
-| `mqttwire.VARINT_MAX`, `.VARINT_MAX_BYTES`, `.PROTOCOL_NAME`, `.PROTOCOL_LEVEL_311`, `.PROTOCOL_LEVEL_50` | yes (they are constants) |
-| `mqttpkt`'s `REASON_*` and `PROP_*` constants | yes (they are constants) |
-| `mqttwire.version_level`, `.version_of`, `.qos_number`, `.qos_of` | no |
-| `mqttwire.varint_len`, `.encode_varint`, `.decode_varint` | no |
-| `mqttwire.encode_string`, `.decode_string`, `.is_valid_mqtt_string` | no |
-| `mqtttopic.is_valid_topic_name`, `.is_valid_topic_filter`, `.topic_name_fault`, `.topic_filter_fault` | no |
-| `mqtttopic.matches`, `.level_count`, `.is_dollar_topic` | no |
-| `mqtttopic.is_shared_filter`, `.share_group`, `.share_filter` | no |
-| `mqttpkt.kind_byte`, `.kind_of`, `.packet_kind`, `.kind_in_version` | no |
-| `mqttpkt.needs_packet_id`, `.fixed_header_flags` | no |
-| `mqttpkt.is_failure`, `.reason_text` | no |
-| `mqttpkt.property_kind`, `.property_allowed_in`, `.property_repeatable`, `.find_property`, `.user_properties` | no |
-| `mqttread.default_limits`, `.embedded_limits`, `.reader`, `.with_version`, `.version_of` | no |
-| `mqttread.scan`, `.feed`, `.feed_byte`, `.take`, `.pending_len`, `.offset` | no |
-| `mqttread.decode`, `.protocol_level_of`, `.drain` | no |
-| `mqttwrite.encode`, `.encoded_len`, `.encode_body`, `.fixed_header_bytes` | no |
-| `mqttwrite.connect`, `.publish`, `.subscribe`, `.ack`, `.disconnect_with`, `.encode_properties` | no |
-| `mqtterr.offset_of`, `.disconnect_reason`, both `message` implementations | no |
+`tests/packets_tests.nv` holds every control packet of both versions
+written out in hex and checked by hand, field by field, against chapter
+3 of each specification. The 3.1.1 CONNECT carries the Connect Flags
+byte 0xCE of the specification's own example. Each vector is decoded,
+its fields are checked, and it is encoded back, and the encoding has to
+be the same bytes. `tests/refusals_tests.nv` raises every refusal with
+the input that should raise it and checks the offset and the packet
+kind it carries. `tests/tables_tests.nv` walks every property
+identifier and every reason code against MQTT 5.0 sections 2.2.2.2 and
+2.4. `tests/roundtrip_tests.nv` generates packets of every kind in both
+versions from a fixed seed and checks that each re-encodes to the same
+bytes and that a stream split at any byte reads back the same packets.
 
 ## Licence
 
