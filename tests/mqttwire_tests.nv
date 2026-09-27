@@ -1,7 +1,5 @@
 // tests/mqttwire_tests.nv — the API tests for the version, the QoS and
-// the variable-length integer, written against the signatures.
-//
-// They COMPILE today and they FAIL at run with `not implemented`.
+// the variable-length integer.
 //
 // The varint vectors are the specification's own table: 0, 127, 128,
 // 16383, 16384, 2097151, 2097152, 268435455 are the eight boundaries,
@@ -12,8 +10,6 @@ use mqttwire
 
 @test
 fn test_the_protocol_constants_are_the_specification_s() [io]
-    // Real today: the constants are the one part of an interface that
-    // needs no body.
     test.case("the names and the levels")
     test.assert(mqttwire.PROTOCOL_NAME == "MQTT")
     test.assert(mqttwire.PROTOCOL_LEVEL_311 == 4)
@@ -80,8 +76,8 @@ fn test_a_varint_round_trips() [io]
         Err(_)    => test.fail("128 is in range")
         Ok(bytes) =>
             test.assert(list.len(bytes) == 2)
-            test.assert(bytes[0] as Int == 0x80)
-            test.assert(bytes[1] as Int == 0x01)
+            test.assert((bytes[0] as Int) == 0x80)
+            test.assert((bytes[1] as Int) == 0x01)
             match mqttwire.decode_varint(bytes, 0)
                 VarIntValue(v, n) =>
                     test.assert(v == 128)
@@ -141,8 +137,8 @@ fn test_a_string_round_trips_through_its_length_prefix() [io]
         Err(_)    => test.fail("that is the protocol name itself")
         Ok(bytes) =>
             test.assert(list.len(bytes) == 6)
-            test.assert(bytes[0] as Int == 0)
-            test.assert(bytes[1] as Int == 4)
+            test.assert((bytes[0] as Int) == 0)
+            test.assert((bytes[1] as Int) == 4)
             match mqttwire.decode_string(bytes, 0)
                 Err(_)  => test.fail("what encode wrote, decode reads")
                 Ok(got) =>

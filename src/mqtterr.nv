@@ -1,41 +1,38 @@
 // mqtterr.nv — every way an MQTT packet can refuse to be read or
 // written.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
-// TWO TYPES, BECAUSE THERE ARE TWO AUDIENCES
-//
-// `MqttDecodeError` is "the peer sent something MQTT does not allow",
-// and MQTT 5.0 says what to do about it: send a DISCONNECT with a
-// reason code and close.  `disconnect_reason` is that answer, so an
-// endpoint does not have to choose between forty reason codes with a
-// specification open beside it.
-//
-// `MqttEncodeError` is "you asked me to write something MQTT does not
-// allow" — a QoS 0 PUBLISH with a packet identifier, a topic with a
-// wildcard in it, a 5.0 property on a 3.1.1 connection.  That is the
-// calling program's fault, there is no reason code for it, and a caller
-// matching one enum for both would be writing arms it can never reach.
+// There are two error types because there are two audiences.
+// `MqttDecodeError` means the peer sent something MQTT does not allow.
+// MQTT 5.0 says what to do about that: send a DISCONNECT with a reason
+// code and close, and `disconnect_reason` chooses the code.
+// `MqttEncodeError` means the calling program asked for something MQTT
+// does not allow, such as a QoS 0 PUBLISH with a packet identifier.
+// That is the caller's fault, no reason code goes with it, and a caller
+// matching one enum for both would write arms it can never reach.
 //
 // Neither means "wait for more bytes".  That is `mqttread.MqttScan`'s
-// `NeedMore` and `packet: None` on a step, which on a socket is the
-// ordinary case.
+// `NeedMore`, and `packet: None` on a step.
 //
-// EVERY REFUSAL SAYS WHERE, AND MOST SAY WHICH PACKET
+// A refusal carries a byte offset where it has one, and the packet kind
+// where it has one, so a log line says which byte of which packet was
+// wrong.
 //
-// An MQTT deployment is a hundred devices from four vendors, and the
-// question a person has is always "which one of them is sending this".
-// A byte offset and a packet kind are what turns a log line into an
-// answer.
+// Every function here is `@tier(rt)`.
+
+use mqttpkt
 
 // MqttDecodeError is why a byte stream is not a well-formed MQTT
 // packet.
 pub enum MqttDecodeError
-    // Fewer bytes present than the fixed header needs.  Distinct from
-    // `NeedMore`: this is a caller handing `decode` a buffer that was
-    // already too short, not a stream that has not finished arriving.
+    // Fewer bytes present than a field needs: the bytes end at `have`
+    // and the field ends at `need`.  The end is the packet's, or a
+    // property section's for a property that runs past its section.
+    // Distinct from `NeedMore`: this is a caller handing `decode` a
+    // buffer that was already too short, not a stream that has not
+    // finished arriving.
     PacketTooShort(have: Int, need: Int)
-    // A remaining-length field with a fifth continuation byte.
+    // A variable byte integer with a fifth continuation byte: the
+    // remaining length, or a property section's length.
     RemainingLengthTooLong(at: Int)
     // The remaining length and the bytes actually present disagree.
     RemainingLengthMismatch(declared: Int, actual: Int)
@@ -45,6 +42,11 @@ pub enum MqttDecodeError
     // specification fixes it at — 2 for PUBREL, SUBSCRIBE and
     // UNSUBSCRIBE, 0 for most of the rest.  Refused rather than
     // ignored: MQTT says a receiver MUST close the connection on one.
+    // The same variant carries a flags byte inside a packet that breaks
+    // its rules: a CONNECT's Connect Flags with the reserved bit set,
+    // a will QoS or will retain without a will, or a 3.1.1 password
+    // without a user name; and a CONNACK's acknowledge flags with a
+    // reserved bit set.  `flags` is the byte as it arrived.
     BadFixedHeaderFlags(kind: MqttPacketKind, flags: Int)
     // A CONNECT whose protocol name is not `MQTT`.
     BadProtocolName(name: Str)
@@ -52,7 +54,9 @@ pub enum MqttDecodeError
     // 3.1, which this package does not speak.
     UnsupportedProtocolLevel(level: Int)
     // A QoS field of 3, which is the reserved pattern rather than a
-    // fourth level.
+    // fourth level.  A SUBSCRIBE's subscription options byte with a
+    // reserved bit set, or with a retain-handling value of 3, is
+    // refused with this variant too, and `value` is the whole byte.
     BadQosValue(value: Int, at: Int)
     // A packet that must carry a packet identifier and does not.
     MissingPacketId(kind: MqttPacketKind)
@@ -97,14 +101,46 @@ pub enum MqttDecodeError
     // and a decoder that ignored the remainder would accept a packet
     // its peer would refuse.
     TrailingBytesInPacket(kind: MqttPacketKind, extra: Int)
+    // A property section holding more properties than the reader's
+    // `max_properties`.
+    TooManyProperties(count: Int, cap: Int)
+    // The source `mqttread.drain` was reading failed.  `detail` is the
+    // source's own message.
+    SourceReadFailed(detail: Str)
 
 // message renders the refusal as one line of prose.
 //
 // `Result<_, MqttDecodeError>` requires it: SPEC § 3.4 admits a
 // `Result` error type only if it implements `Error`.
 impl Error for MqttDecodeError
+    @tier(rt)
     fn message(self) -> Str
-        todo("mqtt-codec-nv.mqtterr.MqttDecodeError.message")
+        match self
+            PacketTooShort(have, need)                => "the bytes end at " + str.from_int(have) + " and the field needs " + str.from_int(need)
+            RemainingLengthTooLong(at)                => "the variable byte integer at " + str.from_int(at) + " has a fifth byte"
+            RemainingLengthMismatch(declared, actual) => "the remaining length says " + str.from_int(declared) + " and " + str.from_int(actual) + " bytes follow"
+            UnknownPacketKind(byte)                   => "packet type " + str.from_int(byte >> 4) + " is reserved"
+            BadFixedHeaderFlags(kind, flags)          => "the flags " + str.from_int(flags) + " are not legal in " + kind_name(kind)
+            BadProtocolName(name)                     => "the protocol name is '" + name + "', not 'MQTT'"
+            UnsupportedProtocolLevel(level)           => "protocol level " + str.from_int(level) + " is neither 4 nor 5"
+            BadQosValue(value, at)                    => "the QoS value " + str.from_int(value) + " at " + str.from_int(at) + " is not legal"
+            MissingPacketId(kind)                     => kind_name(kind) + " has no packet identifier"
+            ZeroPacketId(kind)                        => kind_name(kind) + " has packet identifier 0"
+            UnexpectedPacketId(kind)                  => kind_name(kind) + " at QoS 0 has a packet identifier"
+            DupOnQos0                                 => "PUBLISH at QoS 0 has its DUP flag set"
+            BadUtf8String(at)                         => "the string at " + str.from_int(at) + " is not legal UTF-8"
+            StringOverrunsPacket(at, declared)        => "the string at " + str.from_int(at) + " declares " + str.from_int(declared) + " bytes, past the end of the packet"
+            BadTopic(at, fault)                       => "the topic at " + str.from_int(at) + " is not legal: " + fault_text(fault)
+            EmptySubscriptionList(kind)               => kind_name(kind) + " lists nothing"
+            UnknownProperty(id, at)                   => "property " + str.from_int(id) + " at " + str.from_int(at) + " is not assigned"
+            DuplicateProperty(id, at)                 => "property " + str.from_int(id) + " at " + str.from_int(at) + " appears twice"
+            PropertyNotAllowed(id, kind)              => "property " + str.from_int(id) + " is not allowed in " + kind_name(kind)
+            PropertiesOnV311(kind)                    => kind_name(kind) + " carries properties on MQTT 3.1.1"
+            PacketNotInVersion(kind, version)         => kind_name(kind) + " does not exist in " + version_name(version)
+            PacketTooLarge(bytes, cap)                => "the packet is " + str.from_int(bytes) + " bytes and the limit is " + str.from_int(cap)
+            TrailingBytesInPacket(kind, extra)        => kind_name(kind) + " has " + str.from_int(extra) + " bytes left over"
+            TooManyProperties(count, cap)             => "the packet carries " + str.from_int(count) + " properties and the limit is " + str.from_int(cap)
+            SourceReadFailed(detail)                  => "the source failed: " + detail
 
 // MqttEncodeError is why a packet this package was asked to write would
 // not have been legal MQTT.
@@ -117,8 +153,11 @@ pub enum MqttEncodeError
     PacketIdRequired(kind: MqttPacketKind)
     // A QoS 0 PUBLISH given a packet identifier.
     PacketIdForbidden(kind: MqttPacketKind)
-    // A packet identifier of 0.
+    // A packet identifier of 0, or one above 65,535.  0 is the value
+    // that means there is none, and two bytes hold no more.
     ZeroPacketIdToWrite(kind: MqttPacketKind)
+    // A QoS 0 PUBLISH with its DUP flag set.
+    DupOnQos0ToWrite
     // A field that exists in one version and not the other: a property
     // list, a reason code, a subscription option, an AUTH packet, all
     // on a 3.1.1 connection.  `what` names the field, because the fix
@@ -134,11 +173,31 @@ pub enum MqttEncodeError
     // A whole packet larger than `VARINT_MAX` plus its fixed header,
     // which has no encoding.
     PacketTooLargeToWrite(bytes: Int)
+    // A property MQTT 5.0 does not allow in this packet: an identifier
+    // it does not assign, one the packet may not carry, or a value of
+    // the wrong shape for its identifier.
+    PropertyNotAllowedToWrite(id: Int, kind: MqttPacketKind)
+    // A second copy of a property that may appear only once.
+    DuplicatePropertyToWrite(id: Int)
 
 // message renders the refusal as one line of prose.
 impl Error for MqttEncodeError
+    @tier(rt)
     fn message(self) -> Str
-        todo("mqtt-codec-nv.mqtterr.MqttEncodeError.message")
+        match self
+            VarIntOutOfRange(value)             => str.from_int(value) + " has no variable byte integer encoding"
+            TopicInvalidToWrite(fault)          => "the topic is not legal: " + fault_text(fault)
+            PacketIdRequired(kind)              => kind_name(kind) + " needs a packet identifier"
+            PacketIdForbidden(kind)             => kind_name(kind) + " at QoS 0 takes no packet identifier"
+            ZeroPacketIdToWrite(kind)           => kind_name(kind) + " needs a packet identifier from 1 to 65535"
+            DupOnQos0ToWrite                    => "PUBLISH at QoS 0 cannot set DUP"
+            FieldNotInVersion(what, version)    => what + " does not exist in " + version_name(version)
+            StringNotWritable(bytes)            => "a string of " + str.from_int(bytes) + " bytes cannot be written"
+            EmptySubscription(kind)             => kind_name(kind) + " lists nothing"
+            BadRetainHandling(value)            => "retain handling " + str.from_int(value) + " is not 0, 1 or 2"
+            PacketTooLargeToWrite(bytes)        => "a packet of " + str.from_int(bytes) + " bytes has no encoding"
+            PropertyNotAllowedToWrite(id, kind) => "property " + str.from_int(id) + " cannot be written in " + kind_name(kind)
+            DuplicatePropertyToWrite(id)        => "property " + str.from_int(id) + " may appear only once"
 
 // offset_of is the byte a decode refusal stopped at, counted from the
 // first byte of the packet.
@@ -147,8 +206,21 @@ impl Error for MqttEncodeError
 // version does not have is a fact about the whole packet, not about a
 // byte in it — rather than 0, because byte 0 exists and a caller that
 // printed it would have been told something false.
-pub fn offset_of(e: MqttDecodeError) -> Int
-    todo("mqtt-codec-nv.mqtterr.offset_of")
+pub @tier(rt)
+fn offset_of(e: MqttDecodeError) -> Int
+    match e
+        PacketTooShort(have, _)     => have
+        RemainingLengthTooLong(at)  => at
+        UnknownPacketKind(_)        => 0
+        BadFixedHeaderFlags(_, _)   => 0
+        BadQosValue(_, at)          => at
+        DupOnQos0                   => 0
+        BadUtf8String(at)           => at
+        StringOverrunsPacket(at, _) => at
+        BadTopic(at, _)             => at
+        UnknownProperty(_, at)      => at
+        DuplicateProperty(_, at)    => at
+        _                           => -1
 
 // disconnect_reason is the MQTT 5.0 reason code to send in the
 // DISCONNECT that answers a decode refusal.
@@ -156,12 +228,90 @@ pub fn offset_of(e: MqttDecodeError) -> Int
 // § 4.13 says a receiver that finds a protocol error sends a
 // DISCONNECT with a reason and closes, and choosing between forty codes
 // with the specification open beside you is exactly the work a codec
-// should have done once.  `REASON_PROTOCOL_ERROR` for most,
-// `REASON_TOPIC_NAME_INVALID` and `REASON_TOPIC_FILTER_INVALID` for the
-// topic faults, `REASON_PACKET_TOO_LARGE` for `PacketTooLarge`.
+// should have done once.  `REASON_PACKET_TOO_LARGE` for
+// `PacketTooLarge`.  `REASON_MALFORMED_PACKET` for a packet that could
+// not be parsed: a length that disagrees with the bytes, a string that
+// is not UTF-8, an unknown property, bytes left over.  For a topic
+// fault, `REASON_TOPIC_NAME_INVALID` when only a name can have it,
+// `REASON_TOPIC_FILTER_INVALID` when only a filter can,
+// `REASON_SHARED_SUBSCRIPTIONS_NOT_SUPPORTED` for a shared subscription
+// on 3.1.1, and `REASON_MALFORMED_PACKET` for the faults a string of
+// either kind can have.  `REASON_UNSPECIFIED_ERROR` for a source that
+// failed, and `REASON_PROTOCOL_ERROR` for the rest.
 //
 // A 3.1.1 connection has nowhere to put this — its DISCONNECT carries
 // no reason and a broker may not send one at all — so a 3.1.1 endpoint
 // closes the socket, and the value is still worth having for the log.
-pub fn disconnect_reason(e: MqttDecodeError) -> MqttReasonCode
-    todo("mqtt-codec-nv.mqtterr.disconnect_reason")
+pub @tier(rt)
+fn disconnect_reason(e: MqttDecodeError) -> MqttReasonCode
+    match e
+        PacketTooLarge(_, _)          => reason(mqttpkt.REASON_PACKET_TOO_LARGE)
+        BadTopic(_, fault)            => topic_reason(fault)
+        PacketTooShort(_, _)          => reason(mqttpkt.REASON_MALFORMED_PACKET)
+        RemainingLengthTooLong(_)     => reason(mqttpkt.REASON_MALFORMED_PACKET)
+        RemainingLengthMismatch(_, _) => reason(mqttpkt.REASON_MALFORMED_PACKET)
+        BadUtf8String(_)              => reason(mqttpkt.REASON_MALFORMED_PACKET)
+        StringOverrunsPacket(_, _)    => reason(mqttpkt.REASON_MALFORMED_PACKET)
+        UnknownProperty(_, _)         => reason(mqttpkt.REASON_MALFORMED_PACKET)
+        TrailingBytesInPacket(_, _)   => reason(mqttpkt.REASON_MALFORMED_PACKET)
+        SourceReadFailed(_)           => reason(mqttpkt.REASON_UNSPECIFIED_ERROR)
+        _                             => reason(mqttpkt.REASON_PROTOCOL_ERROR)
+
+// A reason code from its number.
+@tier(rt)
+fn reason(code: Int) -> MqttReasonCode
+    MqttReasonCode { code: code }
+
+// The reason code a topic fault is answered with.
+@tier(rt)
+fn topic_reason(fault: MqttTopicFault) -> MqttReasonCode
+    match fault
+        WildcardInName(_)              => reason(mqttpkt.REASON_TOPIC_NAME_INVALID)
+        MultiLevelNotLast(_)           => reason(mqttpkt.REASON_TOPIC_FILTER_INVALID)
+        WildcardNotWholeLevel(_)       => reason(mqttpkt.REASON_TOPIC_FILTER_INVALID)
+        EmptyShareGroup                => reason(mqttpkt.REASON_TOPIC_FILTER_INVALID)
+        WildcardInShareGroup(_)        => reason(mqttpkt.REASON_TOPIC_FILTER_INVALID)
+        SharedSubscriptionNotInVersion => reason(mqttpkt.REASON_SHARED_SUBSCRIPTIONS_NOT_SUPPORTED)
+        _                              => reason(mqttpkt.REASON_MALFORMED_PACKET)
+
+// The specification's name for a packet kind.
+pub @tier(rt)
+fn kind_name(k: MqttPacketKind) -> Str
+    match k
+        Connect     => "CONNECT"
+        ConnAck     => "CONNACK"
+        Publish     => "PUBLISH"
+        PubAck      => "PUBACK"
+        PubRec      => "PUBREC"
+        PubRel      => "PUBREL"
+        PubComp     => "PUBCOMP"
+        Subscribe   => "SUBSCRIBE"
+        SubAck      => "SUBACK"
+        Unsubscribe => "UNSUBSCRIBE"
+        UnsubAck    => "UNSUBACK"
+        PingReq     => "PINGREQ"
+        PingResp    => "PINGRESP"
+        Disconnect  => "DISCONNECT"
+        Auth        => "AUTH"
+
+// The name of a protocol version.
+@tier(rt)
+fn version_name(v: MqttVersion) -> Str
+    match v
+        Mqtt311 => "MQTT 3.1.1"
+        Mqtt50  => "MQTT 5.0"
+
+// A topic fault in words.
+pub @tier(rt)
+fn fault_text(f: MqttTopicFault) -> Str
+    match f
+        EmptyTopic                     => "it is empty"
+        TopicTooLong(bytes)            => "it is " + str.from_int(bytes) + " bytes, over 65535"
+        WildcardInName(at)             => "a topic name has a wildcard at " + str.from_int(at)
+        NulInTopic(at)                 => "it has U+0000 at " + str.from_int(at)
+        MultiLevelNotLast(at)          => "the # at " + str.from_int(at) + " is not the last level"
+        WildcardNotWholeLevel(at)      => "the wildcard at " + str.from_int(at) + " shares its level"
+        BadUtf8Topic(at)               => "it is not legal UTF-8 at " + str.from_int(at)
+        EmptyShareGroup                => "the share group is empty"
+        WildcardInShareGroup(at)       => "the share group has a wildcard at " + str.from_int(at)
+        SharedSubscriptionNotInVersion => "MQTT 3.1.1 has no shared subscriptions"

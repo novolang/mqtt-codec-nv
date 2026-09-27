@@ -1,7 +1,5 @@
 // tests/mqttpkt_tests.nv — the API tests for the packet types and the
-// version rules, written against the signatures.
-//
-// They COMPILE today and they FAIL at run with `not implemented`.
+// version rules.
 //
 // What the compiler has already decided by the time these run is the
 // interesting half: that four acknowledgement packets share one struct
@@ -17,8 +15,6 @@ fn success() -> MqttReasonCode
 
 @test
 fn test_the_reason_codes_worth_naming_are_the_specification_s() [io]
-    // Real today: the constants are the one part of an interface that
-    // needs no body.
     test.case("the ones a caller actually writes")
     test.assert(mqttpkt.REASON_SUCCESS == 0x00)
     test.assert(mqttpkt.REASON_GRANTED_QOS_1 == 0x01)
@@ -58,7 +54,7 @@ fn test_a_packet_kind_round_trips_through_its_four_bits() [io]
 
 @test
 fn test_four_packets_share_one_struct_and_the_variant_says_which() [io]
-    // THE DESIGN DECISION, ASSERTED.  PUBACK, PUBREC, PUBREL and
+    // PUBACK, PUBREC, PUBREL and
     // PUBCOMP are identical on the wire; four near-identical structs
     // would have meant four near-identical decoders and no more
     // information for a caller.

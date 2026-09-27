@@ -1,42 +1,34 @@
-// mqttread.nv — the load-bearing interface: an MQTT reader that
-// performs nothing.
+// mqttread.nv — reading MQTT packets from bytes, with no socket.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
-// THE SHAPE, AND WHY IT IS THIS ONE
-//
-// `mqtt-codec-nv` is a `core` package, so its budget is no effects at
-// all: no socket, no keep-alive timer, no reconnect, no session store.
 // An MQTT connection is a byte stream that arrives in whatever pieces
-// TCP felt like.  The two are reconciled by a FEED-AND-DRAIN STATE
-// MACHINE: the host holds the connection, hands this package whatever
-// bytes it has, and takes back the packets those bytes completed.
+// TCP delivers.  A reader is the state between "some bytes arrived" and
+// "here is a packet": the host holds the connection, feeds the reader
+// what it received, and takes back the packets those bytes completed.
 //
 //     var r = mqttread.reader(Mqtt50, mqttread.default_limits())
-//     let step = mqttread.feed(r, chunk)!      // as many times as you like
+//     let step = mqttread.feed(r, chunk)!      // as many times as needed
 //     let more = mqttread.take(step.reader)!   // until `packet` is None
 //
-// `packet: None` means "not yet" rather than "never", which on a socket
-// is the ordinary case.  That is the same line `hci-codec-nv` draws
-// between its `Scan` and its `DecodeError`, and it is drawn here for
-// the same reason.
+// `packet: None` means "not yet", which on a socket is the ordinary
+// case.
 //
-// THE VERSION IS ON THE READER, AND A BROKER CHANGES IT
+// A broker learns a connection's version from its CONNECT, and the
+// CONNECT is the same in both versions up to its protocol level byte.
+// So a broker makes its reader at `Mqtt311`, reads the CONNECT, and
+// moves the reader to the version it named with `with_version`, which
+// keeps the bytes already buffered.
 //
-// A broker does not know which version a connection speaks until it has
-// read that connection's CONNECT, and the CONNECT itself is
-// version-independent up to its protocol level byte.  So a reader is
-// made at `Mqtt311`, the CONNECT is read, and `with_version` gives back
-// a reader for what it said.  A codec that had taken the version as a
-// build flag or a package-level constant could not have served a broker
-// at all.
+// The reader does not answer a PINGREQ, track packet identifiers in
+// flight or expire a session.  An endpoint must do all three, and each
+// needs a clock or a store, which mqtt-nv provides.
 //
-// WHAT THE READER WILL NOT DO
-//
-// It does not answer a PINGREQ, it does not track in-flight message
-// identifiers, and it does not expire a session.  All three are things
-// an endpoint must do and all three need a clock or a store, which is
-// what mqtt-nv is for.  This half is the half that runs on the device.
+// Every function here is `@tier(rt)`.  Reading from a stream until it
+// is empty is `mqttdrain.drain`, in a module of its own because a
+// device build has no stream to read.
+
+use mqttwire
+use mqttpkt
+use mqtttopic
 
 // MqttScan is what a look at a partial buffer concluded.
 //
@@ -52,11 +44,16 @@ pub enum MqttScan
     // A whole packet is at the front, `length` bytes long including the
     // fixed header.
     Complete(length: Int)
-    // The first byte's packet type is 0 or 15, which MQTT reserves.
-    // There is no resynchronising in MQTT — the stream has no framing
-    // outside the packets themselves — so a caller that meets this
-    // closes the connection.
+    // The first byte's packet type is 0, which MQTT reserves.  There is
+    // no resynchronising in MQTT — the stream has no framing outside
+    // the packets themselves — so a caller that meets this closes the
+    // connection.  Type 15 is AUTH, which `decode` refuses on a 3.1.1
+    // reader.
     BadFirstByte(byte: Int)
+    // The remaining length at offset `at` has a fifth continuation
+    // byte, which the encoding does not have.  A caller that meets this
+    // closes the connection too.
+    BadLength(at: Int)
 
 // MqttLimits is what a reader will refuse to grow past.
 //
@@ -100,17 +97,13 @@ pub struct MqttReader
     pending: [u8]
     consumed: Int
 
-// MqttDrained is a reader and every packet a drain produced.
-pub struct MqttDrained
-    reader: MqttReader
-    packets: [MqttPacket]
-
 // default_limits is a packet of 256 KiB and 256 properties.
 //
 // What a broker on a server survives with.  A device wants
 // `embedded_limits`.
-pub fn default_limits() -> MqttLimits
-    todo("mqtt-codec-nv.mqttread.default_limits")
+pub @tier(rt)
+fn default_limits() -> MqttLimits
+    MqttLimits { max_packet: 262144, max_properties: 256 }
 
 // embedded_limits is a packet of 1 KiB and 16 properties.
 //
@@ -119,15 +112,17 @@ pub fn default_limits() -> MqttLimits
 // that cannot hold a 256 KiB retained message needs to say so before
 // one is sent to it.  Named rather than left to each device caller to
 // invent.
-pub fn embedded_limits() -> MqttLimits
-    todo("mqtt-codec-nv.mqttread.embedded_limits")
+pub @tier(rt)
+fn embedded_limits() -> MqttLimits
+    MqttLimits { max_packet: 1024, max_properties: 16 }
 
 // reader is a reader holding nothing, for one protocol version.
 //
 // A broker makes one at `Mqtt311`, reads the CONNECT, and calls
 // `with_version` with what the protocol level byte said.
-pub fn reader(version: MqttVersion, limits: MqttLimits) -> MqttReader
-    todo("mqtt-codec-nv.mqttread.reader")
+pub @tier(rt)
+fn reader(version: MqttVersion, limits: MqttLimits) -> MqttReader
+    MqttReader { version: version, limits: limits, pending: [], consumed: 0 }
 
 // with_version is the same reader, reading the other version from here
 // on.
@@ -137,8 +132,9 @@ pub fn reader(version: MqttVersion, limits: MqttLimits) -> MqttReader
 // new version's.  This is the one seam where a broker's two-version
 // support lives, and it is one function rather than a second reader
 // type because the buffer must not be dropped across it.
-pub fn with_version(r: MqttReader, version: MqttVersion) -> MqttReader
-    todo("mqtt-codec-nv.mqttread.with_version")
+pub @tier(rt)
+fn with_version(r: MqttReader, version: MqttVersion) -> MqttReader
+    MqttReader { version: version, limits: r.limits, pending: r.pending, consumed: r.consumed }
 
 // scan is how much of the front of `buf` is one packet.
 //
@@ -156,16 +152,33 @@ pub fn with_version(r: MqttReader, version: MqttVersion) -> MqttReader
 //         Complete(n)    => println("${n}")       // 2
 //         NeedMore       => println("not yet")
 //         BadFirstByte(_) => println("no such packet type")
+//         BadLength(_)    => println("a length with no end")
 // ```
-pub fn scan(buf: [u8]) -> MqttScan
-    todo("mqtt-codec-nv.mqttread.scan")
+pub @tier(rt)
+fn scan(buf: [u8]) -> MqttScan
+    if list.len(buf) == 0
+        return NeedMore
+    let first = buf[0] as Int
+    if (first >> 4) == 0
+        return BadFirstByte(first)
+    match mqttwire.decode_varint(buf, 1)
+        VarIntNeedMore    => NeedMore
+        VarIntTooLong     => BadLength(1)
+        VarIntValue(n, w) =>
+            let whole = 1 + w + n
+            if list.len(buf) < whole
+                return NeedMore
+            Complete(whole)
 
 // feed adds bytes and takes one packet, if the addition completed one.
 //
-// Drains ONE packet.  A feed carrying three leaves two inside, and
-// `take` is what gets them; `drain` is that loop written once.
-pub fn feed(r: MqttReader, bytes: [u8]) -> Result<MqttStep, MqttDecodeError>
-    todo("mqtt-codec-nv.mqttread.feed")
+// Takes one packet.  A feed carrying three leaves two inside, and
+// `take` is what gets them; `mqttdrain.drain` is that loop written
+// once.
+pub @tier(rt)
+fn feed(r: MqttReader, bytes: [u8]) -> Result<MqttStep, MqttDecodeError>
+    take(MqttReader { version: r.version, limits: r.limits,
+                      pending: list.concat(r.pending, bytes), consumed: r.consumed })
 
 // feed_byte adds one byte and takes a packet if it completed one.
 //
@@ -173,28 +186,49 @@ pub fn feed(r: MqttReader, bytes: [u8]) -> Result<MqttStep, MqttDecodeError>
 // nothing to allocate to pass it.  hci-codec-nv carries the same
 // function for the same reason, and MQTT over a serial link to a
 // cellular module is the case that needs it here.
-pub fn feed_byte(r: MqttReader, byte: Int) -> Result<MqttStep, MqttDecodeError>
-    todo("mqtt-codec-nv.mqttread.feed_byte")
+pub @tier(rt)
+fn feed_byte(r: MqttReader, byte: Int) -> Result<MqttStep, MqttDecodeError>
+    feed(r, [(byte & 0xFF) as u8])
 
 // take takes one packet if a complete one is already buffered, adding
 // nothing.
-pub fn take(r: MqttReader) -> Result<MqttStep, MqttDecodeError>
-    todo("mqtt-codec-nv.mqttread.take")
+pub @tier(rt)
+fn take(r: MqttReader) -> Result<MqttStep, MqttDecodeError>
+    let cap = r.limits.max_packet
+    match scan(r.pending)
+        BadFirstByte(b) => Err(UnknownPacketKind(b))
+        BadLength(at)   => Err(RemainingLengthTooLong(r.consumed + at))
+        NeedMore        =>
+            let declared = declared_len(r.pending)
+            if declared > cap
+                return Err(PacketTooLarge(declared, cap))
+            Ok(MqttStep { reader: r, packet: None })
+        Complete(n)     =>
+            if n > cap
+                return Err(PacketTooLarge(n, cap))
+            let packet = decode(list.slice(r.pending, 0, n), r.version, r.limits)!
+            let rest = MqttReader { version: r.version, limits: r.limits,
+                                    pending: list.slice(r.pending, n, list.len(r.pending)),
+                                    consumed: r.consumed + n }
+            Ok(MqttStep { reader: rest, packet: Some(packet) })
 
 // pending_len is how many bytes the reader is holding.
 //
 // For a caller that bounds its own buffering, and for a supervisor that
 // wants to notice a peer sitting on half a packet forever.
-pub fn pending_len(r: MqttReader) -> Int
-    todo("mqtt-codec-nv.mqttread.pending_len")
+pub @tier(rt)
+fn pending_len(r: MqttReader) -> Int
+    list.len(r.pending)
 
 // offset is how many bytes this reader has consumed since it was made.
-pub fn offset(r: MqttReader) -> Int
-    todo("mqtt-codec-nv.mqttread.offset")
+pub @tier(rt)
+fn offset(r: MqttReader) -> Int
+    r.consumed
 
 // version_of is the version this reader is reading.
-pub fn version_of(r: MqttReader) -> MqttVersion
-    todo("mqtt-codec-nv.mqttread.version_of")
+pub @tier(rt)
+fn version_of(r: MqttReader) -> MqttVersion
+    r.version
 
 // decode reads one whole packet out of a byte list, for a caller that
 // already has the bytes.
@@ -202,9 +236,45 @@ pub fn version_of(r: MqttReader) -> MqttVersion
 // The pair to `scan`: `scan` says how many bytes one packet is, this
 // turns exactly those bytes into a packet.  A test harness, a capture
 // reader and a fuzzer all want this rather than the state machine.
-pub fn decode(bytes: [u8], version: MqttVersion,
-              limits: MqttLimits) -> Result<MqttPacket, MqttDecodeError>
-    todo("mqtt-codec-nv.mqttread.decode")
+pub @tier(rt)
+fn decode(bytes: [u8], version: MqttVersion,
+          limits: MqttLimits) -> Result<MqttPacket, MqttDecodeError>
+    let n = list.len(bytes)
+    if n < 2
+        return Err(PacketTooShort(n, 2))
+    let first = bytes[0] as Int
+    let Some(kind) = mqttpkt.kind_of(first >> 4) else return Err(UnknownPacketKind(first))
+    if not mqttpkt.kind_in_version(kind, version)
+        return Err(PacketNotInVersion(kind, version))
+    let at = body_start(bytes)!
+    if n > limits.max_packet
+        return Err(PacketTooLarge(n, limits.max_packet))
+    check_fixed_flags(kind, first & 0x0F)!
+    let d = Dec { b: bytes, v: version, limits: limits }
+    match kind
+        Connect     => decode_connect(d, at)
+        ConnAck     => decode_connack(d, at)
+        Publish     => decode_publish(d, at, first & 0x0F)
+        PubAck      => Ok(PubAckPacket(decode_ack(d, at, PubAck)!))
+        PubRec      => Ok(PubRecPacket(decode_ack(d, at, PubRec)!))
+        PubRel      => Ok(PubRelPacket(decode_ack(d, at, PubRel)!))
+        PubComp     => Ok(PubCompPacket(decode_ack(d, at, PubComp)!))
+        Subscribe   => decode_subscribe(d, at)
+        SubAck      => decode_suback(d, at)
+        Unsubscribe => decode_unsubscribe(d, at)
+        UnsubAck    => decode_unsuback(d, at)
+        PingReq     =>
+            finish(d, at, PingReq)!
+            Ok(PingReqPacket)
+        PingResp    =>
+            finish(d, at, PingResp)!
+            Ok(PingRespPacket)
+        Disconnect  =>
+            let t = decode_tail(d, at, Disconnect)!
+            Ok(DisconnectPacket(MqttDisconnect { reason: t.reason, properties: t.properties }))
+        Auth        =>
+            let t = decode_tail(d, at, Auth)!
+            Ok(AuthPacket(MqttAuth { reason: t.reason, properties: t.properties }))
 
 // protocol_level_of reads the protocol level byte out of a CONNECT's
 // bytes without decoding the rest of it.
@@ -214,23 +284,443 @@ pub fn decode(bytes: [u8], version: MqttVersion,
 // both versions, so the level can be read before anything that differs.
 // `None` when the buffer does not hold enough of a CONNECT yet, or does
 // not hold one at all.
-pub fn protocol_level_of(buf: [u8]) -> ?Int
-    todo("mqtt-codec-nv.mqttread.protocol_level_of")
+pub @tier(rt)
+fn protocol_level_of(buf: [u8]) -> ?Int
+    if list.len(buf) < 2 or (buf[0] as Int >> 4) != 1
+        return None
+    match mqttwire.decode_varint(buf, 1)
+        VarIntValue(_, w) =>
+            let at = 1 + w
+            if list.len(buf) < at + 7
+                return None
+            let name: [u8] = [0x00 as u8, 0x04 as u8, 0x4D as u8, 0x51 as u8, 0x54 as u8, 0x54 as u8]
+            for i in 0..6
+                if buf[at + i] != name[i]
+                    return None
+            Some(buf[at + 6] as Int)
+        _                 => None
 
-// drain reads from `src` until it stops giving, and returns every
-// packet that came out.
-//
-// THE LOAD-BEARING SIGNATURE OF THIS PACKAGE.  `S: Read[e]` binds the
-// effect parameter of the standard library's `Read` trait and the
-// clause is `[e]`, so the row means "whatever the impl behind `S`
-// supplies": `[io, net]` against a `TcpStream`, nothing against an
-// in-memory `Buffer`.  Naming `[e]` has not spent an effect — it has
-// said "whatever you hand me" — which is what lets a `core` package
-// offer the read-until-empty loop instead of making every caller write
-// it (SPEC § 5.6).
-//
-// It is the ONLY function in the package with a row, and the only one
-// that could have had one: everything else takes bytes the caller
-// already holds.
-pub fn drain<S: Read[e]>(r: MqttReader, src: S) -> Result<MqttDrained, MqttDecodeError> [e]
-    todo("mqtt-codec-nv.mqttread.drain")
+// ── Decoding ───────────────────────────────────────────────────────
+
+// The whole length a buffer's fixed header declares, or 0 when the
+// remaining length has not all arrived.
+@tier(rt)
+fn declared_len(buf: [u8]) -> Int
+    match mqttwire.decode_varint(buf, 1)
+        VarIntValue(n, w) => 1 + w + n
+        _                 => 0
+
+// Where a packet's body starts, after checking that the remaining
+// length is well formed and equal to the bytes that follow it.
+@tier(rt)
+fn body_start(b: [u8]) -> Result<Int, MqttDecodeError>
+    let n = list.len(b)
+    match mqttwire.decode_varint(b, 1)
+        VarIntNeedMore    => Err(PacketTooShort(n, n + 1))
+        VarIntTooLong     => Err(RemainingLengthTooLong(1))
+        VarIntValue(r, w) =>
+            if 1 + w + r != n
+                return Err(RemainingLengthMismatch(r, n - 1 - w))
+            Ok(1 + w)
+
+// A refusal unless a fixed header's low nibble is legal for its kind.
+@tier(rt)
+fn check_fixed_flags(kind: MqttPacketKind, flags: Int) -> Result<Int, MqttDecodeError>
+    if kind == Publish
+        let qos = (flags >> 1) & 0x03
+        if qos == 3
+            return Err(BadQosValue(3, 0))
+        if qos == 0 and (flags & 0x08) != 0
+            return Err(DupOnQos0)
+        return Ok(flags)
+    var fixed = 0
+    if kind == PubRel or kind == Subscribe or kind == Unsubscribe
+        fixed = 2
+    if flags != fixed
+        return Err(BadFixedHeaderFlags(kind, flags))
+    Ok(flags)
+
+// What a decode reads from: the packet's bytes, the version and the
+// limits.
+struct Dec
+    b: [u8]
+    v: MqttVersion
+    limits: MqttLimits
+
+// A refusal unless `n` more bytes from `at` are inside the packet.
+@tier(rt)
+fn need(d: Dec, at: Int, n: Int) -> Result<Int, MqttDecodeError>
+    if at + n > list.len(d.b)
+        return Err(PacketTooShort(list.len(d.b), at + n))
+    Ok(at + n)
+
+// The two-byte big-endian integer at `at`.  The caller has checked
+// both bytes are there.
+@tier(rt)
+fn u16_at(b: [u8], at: Int) -> Int
+    (b[at] as Int << 8) | b[at + 1] as Int
+
+// The four-byte big-endian integer at `at`.
+@tier(rt)
+fn u32_at(b: [u8], at: Int) -> Int
+    (u16_at(b, at) << 16) | u16_at(b, at + 2)
+
+// A refusal unless the packet ends at `at`.
+@tier(rt)
+fn finish(d: Dec, at: Int, kind: MqttPacketKind) -> Result<Int, MqttDecodeError>
+    let extra = list.len(d.b) - at
+    if extra != 0
+        return Err(TrailingBytesInPacket(kind, extra))
+    Ok(at)
+
+// A packet identifier: two bytes, not zero.
+@tier(rt)
+fn packet_id(d: Dec, at: Int, kind: MqttPacketKind) -> Result<Int, MqttDecodeError>
+    if at + 2 > list.len(d.b)
+        return Err(MissingPacketId(kind))
+    let id = u16_at(d.b, at)
+    if id == 0
+        return Err(ZeroPacketId(kind))
+    Ok(id)
+
+// Binary data: a two-byte length and that many bytes.
+struct BinaryRead
+    data: [u8]
+    next: Int
+
+@tier(rt)
+fn binary_at(d: Dec, at: Int) -> Result<BinaryRead, MqttDecodeError>
+    need(d, at, 2)!
+    let n = u16_at(d.b, at)
+    if at + 2 + n > list.len(d.b)
+        return Err(StringOverrunsPacket(at, n))
+    Ok(BinaryRead { data: list.slice(d.b, at + 2, at + 2 + n), next: at + 2 + n })
+
+// A property section and where the packet carries on.
+struct PropsRead
+    properties: [MqttProperty]
+    next: Int
+
+// One property and where the section carries on.
+struct PropRead
+    property: MqttProperty
+    next: Int
+
+// One property value of shape `kind` at `at`.
+@tier(rt)
+fn property_at(d: Dec, id: Int, kind: MqttPropertyKind,
+               at: Int) -> Result<PropRead, MqttDecodeError>
+    match kind
+        KindByte     =>
+            need(d, at, 1)!
+            Ok(PropRead { property: MqttProperty { id: id, value: PropByte(d.b[at] as Int) },
+                next: at + 1 })
+        KindTwoByte  =>
+            need(d, at, 2)!
+            Ok(PropRead { property: MqttProperty { id: id, value: PropTwoByte(u16_at(d.b, at)) },
+                next: at + 2 })
+        KindFourByte =>
+            need(d, at, 4)!
+            Ok(PropRead { property: MqttProperty { id: id, value: PropFourByte(u32_at(d.b, at)) },
+                next: at + 4 })
+        KindVarInt   =>
+            match mqttwire.decode_varint(d.b, at)
+                VarIntValue(n, w) => Ok(PropRead { property: MqttProperty { id: id, value: PropVarInt(n) }, next: at + w })
+                VarIntTooLong     => Err(RemainingLengthTooLong(at))
+                VarIntNeedMore    => Err(PacketTooShort(list.len(d.b), list.len(d.b) + 1))
+        KindBinary   =>
+            let got = binary_at(d, at)!
+            Ok(PropRead { property: MqttProperty { id: id, value: PropBinary(got.data) },
+                next: got.next })
+        KindText     =>
+            let got = mqttwire.decode_string(d.b, at)!
+            Ok(PropRead { property: MqttProperty { id: id, value: PropText(got.value) },
+                next: at + got.bytes })
+        KindPair     =>
+            let name = mqttwire.decode_string(d.b, at)!
+            let value = mqttwire.decode_string(d.b, at + name.bytes)!
+            Ok(PropRead { property: MqttProperty { id: id, value: PropPair(name.value, value.value) },
+                          next: at + name.bytes + value.bytes })
+
+// The property section at `at`, for a packet of `kind` or, with
+// `will`, a CONNECT's will properties.  On 3.1.1 there is none.
+@tier(rt)
+fn props_at(d: Dec, at: Int, kind: MqttPacketKind, will: Bool) -> Result<PropsRead, MqttDecodeError>
+    if d.v == Mqtt311
+        return Ok(PropsRead { properties: [], next: at })
+    var start = at
+    var len = 0
+    match mqttwire.decode_varint(d.b, at)
+        VarIntValue(n, w) =>
+            start = at + w
+            len = n
+        VarIntTooLong     =>
+            return Err(RemainingLengthTooLong(at))
+        VarIntNeedMore    =>
+            return Err(PacketTooShort(list.len(d.b), list.len(d.b) + 1))
+    let end = start + len
+    if end > list.len(d.b)
+        return Err(PacketTooShort(list.len(d.b), end))
+    var props: [MqttProperty] = []
+    var next = start
+    for pos in start..end
+        if pos == next
+            let Some(id) = varint_value(d.b, pos) else return Err(RemainingLengthTooLong(pos))
+            let id_width = mqttwire.varint_len(id)
+            let Some(shape) = mqttpkt.property_kind(id) else return Err(UnknownProperty(id, pos))
+            let allowed = if will
+                mqttpkt.will_property_allowed(id)
+            else
+                mqttpkt.property_allowed_in(id, kind)
+            if not allowed
+                return Err(PropertyNotAllowed(id, kind))
+            if not mqttpkt.property_repeatable(id) and mqttpkt.find_property(props, id) != None
+                return Err(DuplicateProperty(id, pos))
+            if list.len(props) >= d.limits.max_properties
+                return Err(TooManyProperties(list.len(props) + 1, d.limits.max_properties))
+            let got = property_at(d, id, shape, pos + id_width)!
+            if got.next > end
+                return Err(PacketTooShort(end, got.next))
+            props = list.push(props, got.property)
+            next = got.next
+    Ok(PropsRead { properties: props, next: end })
+
+// The value of the variable byte integer at `at`, or `None` when it is
+// not a complete one.
+@tier(rt)
+fn varint_value(b: [u8], at: Int) -> ?Int
+    match mqttwire.decode_varint(b, at)
+        VarIntValue(n, _) => Some(n)
+        _                 => None
+
+// A string that must be a legal topic name, and where it ends.
+@tier(rt)
+fn topic_name_at(d: Dec, at: Int) -> Result<MqttStringAt, MqttDecodeError>
+    let got = mqttwire.decode_string(d.b, at)!
+    if let Some(fault) = mqtttopic.topic_name_fault(got.value)
+        return Err(BadTopic(at, fault))
+    Ok(got)
+
+// A string that must be a legal topic filter in this version, and
+// where it ends.
+@tier(rt)
+fn topic_filter_at(d: Dec, at: Int) -> Result<MqttStringAt, MqttDecodeError>
+    let got = mqttwire.decode_string(d.b, at)!
+    if let Some(fault) = mqtttopic.topic_filter_fault(got.value)
+        return Err(BadTopic(at, fault))
+    if d.v == Mqtt311 and mqtttopic.is_shared_filter(got.value)
+        return Err(BadTopic(at, SharedSubscriptionNotInVersion))
+    Ok(got)
+
+// A CONNECT (§ 3.1).  Its own protocol level decides whether it has
+// property sections, whatever version the reader is at.
+@tier(rt)
+fn decode_connect(d0: Dec, at0: Int) -> Result<MqttPacket, MqttDecodeError>
+    let name = mqttwire.decode_string(d0.b, at0)!
+    if name.value != mqttwire.PROTOCOL_NAME
+        return Err(BadProtocolName(name.value))
+    var at = at0 + name.bytes
+    need(d0, at, 4)!
+    let level = d0.b[at] as Int
+    let Some(version) = mqttwire.version_of(level) else return Err(UnsupportedProtocolLevel(level))
+    let d = Dec { b: d0.b, v: version, limits: d0.limits }
+    let flags = d.b[at + 1] as Int
+    let has_will = (flags & 0x04) != 0
+    let will_qos = (flags >> 3) & 0x03
+    let has_user = (flags & 0x80) != 0
+    let has_pass = (flags & 0x40) != 0
+    if (flags & 0x01) != 0 or not has_will and (flags & 0x38) != 0
+        return Err(BadFixedHeaderFlags(Connect, flags))
+    if version == Mqtt311 and has_pass and not has_user
+        return Err(BadFixedHeaderFlags(Connect, flags))
+    if will_qos == 3
+        return Err(BadQosValue(3, at + 1))
+    let keep_alive = u16_at(d.b, at + 2)
+    at = at + 4
+    let props = props_at(d, at, Connect, false)!
+    at = props.next
+    let client = mqttwire.decode_string(d.b, at)!
+    at = at + client.bytes
+    var will: ?MqttWill = None
+    if has_will
+        let will_props = props_at(d, at, Connect, true)!
+        at = will_props.next
+        let topic = topic_name_at(d, at)!
+        at = at + topic.bytes
+        let payload = binary_at(d, at)!
+        at = payload.next
+        will = Some(MqttWill {
+            topic: topic.value,
+            payload: payload.data,
+            qos: mqttwire.qos_of(will_qos) ?? AtMostOnce,
+            retain: (flags & 0x20) != 0,
+            properties: will_props.properties })
+    var username: ?Str = None
+    if has_user
+        let got = mqttwire.decode_string(d.b, at)!
+        at = at + got.bytes
+        username = Some(got.value)
+    var password: ?[u8] = None
+    if has_pass
+        let got = binary_at(d, at)!
+        at = got.next
+        password = Some(got.data)
+    finish(d, at, Connect)!
+    Ok(ConnectPacket(MqttConnect {
+        version: version,
+        client_id: client.value,
+        clean_start: (flags & 0x02) != 0,
+        keep_alive: keep_alive,
+        username: username,
+        password: password,
+        will: will,
+        properties: props.properties }))
+
+// A CONNACK (§ 3.2).
+@tier(rt)
+fn decode_connack(d: Dec, at: Int) -> Result<MqttPacket, MqttDecodeError>
+    need(d, at, 2)!
+    let ack = d.b[at] as Int
+    if (ack & 0xFE) != 0
+        return Err(BadFixedHeaderFlags(ConnAck, ack))
+    let props = props_at(d, at + 2, ConnAck, false)!
+    finish(d, props.next, ConnAck)!
+    Ok(ConnAckPacket(MqttConnAck {
+        session_present: ack == 1,
+        reason: MqttReasonCode { code: d.b[at + 1] as Int },
+        properties: props.properties }))
+
+// A PUBLISH (§ 3.3).  An MQTT 5.0 PUBLISH may leave its topic empty
+// when it carries a Topic Alias.
+@tier(rt)
+fn decode_publish(d: Dec, at0: Int, flags: Int) -> Result<MqttPacket, MqttDecodeError>
+    let qos = mqttwire.qos_of((flags >> 1) & 0x03) ?? AtMostOnce
+    let topic = mqttwire.decode_string(d.b, at0)!
+    var at = at0 + topic.bytes
+    var id: ?Int = None
+    if qos != AtMostOnce
+        id = Some(packet_id(d, at, Publish)!)
+        at = at + 2
+    let props = props_at(d, at, Publish, false)!
+    let aliased = d.v == Mqtt50 and topic.value == ""
+        and mqttpkt.find_property(props.properties, mqttpkt.PROP_TOPIC_ALIAS) != None
+    if not aliased
+        if let Some(fault) = mqtttopic.topic_name_fault(topic.value)
+            return Err(BadTopic(at0, fault))
+    Ok(PublishPacket(MqttPublish {
+        topic: topic.value,
+        packet_id: id,
+        qos: qos,
+        retain: (flags & 0x01) != 0,
+        dup: (flags & 0x08) != 0,
+        payload: list.slice(d.b, props.next, list.len(d.b)),
+        properties: props.properties }))
+
+// A reason code and properties that MQTT 5.0 may leave off.
+struct Tail
+    reason: MqttReasonCode
+    properties: [MqttProperty]
+
+// The optional reason and properties at `at` that end a packet: none
+// on 3.1.1; on 5.0 nothing for success, one byte for a reason alone,
+// and a reason and a property section otherwise.
+@tier(rt)
+fn decode_tail(d: Dec, at: Int, kind: MqttPacketKind) -> Result<Tail, MqttDecodeError>
+    let left = list.len(d.b) - at
+    if d.v == Mqtt311 or left == 0
+        finish(d, at, kind)!
+        return Ok(Tail { reason: MqttReasonCode { code: mqttpkt.REASON_SUCCESS }, properties: [] })
+    let reason = MqttReasonCode { code: d.b[at] as Int }
+    if left == 1
+        return Ok(Tail { reason: reason, properties: [] })
+    let props = props_at(d, at + 1, kind, false)!
+    finish(d, props.next, kind)!
+    Ok(Tail { reason: reason, properties: props.properties })
+
+// PUBACK, PUBREC, PUBREL or PUBCOMP (§ 3.4 to § 3.7).
+@tier(rt)
+fn decode_ack(d: Dec, at: Int, kind: MqttPacketKind) -> Result<MqttAck, MqttDecodeError>
+    let id = packet_id(d, at, kind)!
+    let t = decode_tail(d, at + 2, kind)!
+    Ok(MqttAck { packet_id: id, reason: t.reason, properties: t.properties })
+
+// One subscription's options byte (§ 3.8.3.1).
+@tier(rt)
+fn subscription_at(d: Dec, filter: Str, at: Int) -> Result<MqttSubscription, MqttDecodeError>
+    need(d, at, 1)!
+    let o = d.b[at] as Int
+    var reserved = 0xFC
+    if d.v == Mqtt50
+        reserved = 0xC0
+    if (o & reserved) != 0 or (o & 0x03) == 3 or ((o >> 4) & 0x03) == 3
+        return Err(BadQosValue(o, at))
+    Ok(MqttSubscription {
+        filter: filter,
+        qos: mqttwire.qos_of(o & 0x03) ?? AtMostOnce,
+        no_local: (o & 0x04) != 0,
+        retain_as_published: (o & 0x08) != 0,
+        retain_handling: (o >> 4) & 0x03 })
+
+// A SUBSCRIBE (§ 3.8).
+@tier(rt)
+fn decode_subscribe(d: Dec, at: Int) -> Result<MqttPacket, MqttDecodeError>
+    let id = packet_id(d, at, Subscribe)!
+    let props = props_at(d, at + 2, Subscribe, false)!
+    var subs: [MqttSubscription] = []
+    var next = props.next
+    for pos in props.next..list.len(d.b)
+        if pos == next
+            let filter = topic_filter_at(d, pos)!
+            subs = list.push(subs, subscription_at(d, filter.value, pos + filter.bytes)!)
+            next = pos + filter.bytes + 1
+    if list.len(subs) == 0
+        return Err(EmptySubscriptionList(Subscribe))
+    Ok(SubscribePacket(MqttSubscribe { packet_id: id, subscriptions: subs, properties: props.properties }))
+
+// A byte as a reason code.
+@tier(rt)
+fn reason_of(b: u8) -> MqttReasonCode
+    MqttReasonCode { code: b as Int }
+
+// Every remaining byte as a reason code.
+@tier(rt)
+fn reasons_from(d: Dec, at: Int) -> [MqttReasonCode]
+    list.map(list.slice(d.b, at, list.len(d.b)), reason_of)
+
+// A SUBACK (§ 3.9).
+@tier(rt)
+fn decode_suback(d: Dec, at: Int) -> Result<MqttPacket, MqttDecodeError>
+    let id = packet_id(d, at, SubAck)!
+    let props = props_at(d, at + 2, SubAck, false)!
+    let reasons = reasons_from(d, props.next)
+    if list.len(reasons) == 0
+        return Err(EmptySubscriptionList(SubAck))
+    Ok(SubAckPacket(MqttSubAck { packet_id: id, reasons: reasons, properties: props.properties }))
+
+// An UNSUBSCRIBE (§ 3.10).
+@tier(rt)
+fn decode_unsubscribe(d: Dec, at: Int) -> Result<MqttPacket, MqttDecodeError>
+    let id = packet_id(d, at, Unsubscribe)!
+    let props = props_at(d, at + 2, Unsubscribe, false)!
+    var filters: [Str] = []
+    var next = props.next
+    for pos in props.next..list.len(d.b)
+        if pos == next
+            let filter = topic_filter_at(d, pos)!
+            filters = list.push(filters, filter.value)
+            next = pos + filter.bytes
+    if list.len(filters) == 0
+        return Err(EmptySubscriptionList(Unsubscribe))
+    Ok(UnsubscribePacket(MqttUnsubscribe { packet_id: id, filters: filters, properties: props.properties }))
+
+// An UNSUBACK (§ 3.11).  A 3.1.1 UNSUBACK is its packet identifier
+// alone.
+@tier(rt)
+fn decode_unsuback(d: Dec, at: Int) -> Result<MqttPacket, MqttDecodeError>
+    let id = packet_id(d, at, UnsubAck)!
+    if d.v == Mqtt311
+        finish(d, at + 2, UnsubAck)!
+        return Ok(UnsubAckPacket(MqttUnsubAck { packet_id: id, reasons: [], properties: [] }))
+    let props = props_at(d, at + 2, UnsubAck, false)!
+    Ok(UnsubAckPacket(MqttUnsubAck { packet_id: id, reasons: reasons_from(d, props.next),
+                                     properties: props.properties }))

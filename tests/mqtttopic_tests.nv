@@ -1,20 +1,13 @@
 // tests/mqtttopic_tests.nv — the API tests for topic validation and
-// the matching rule, written against the signatures.
-//
-// They COMPILE today and they FAIL at run, with `not implemented:
-// mqtt-codec-nv.mqtttopic.<fn>` from the `todo()` that is each body.
+// the matching rule.
 //
 // The cases are the MQTT specification's own table, plus the four
 // corners every broker gets wrong at least once.
 //
-// EVERY `$` IN THIS FILE IS WRITTEN `\$`.  `$name` in a string literal
-// is interpolation, and MQTT's two reserved prefixes — `$SYS` for a
-// broker's own statistics and `$share/` for a shared subscription —
-// both begin with one.  The escape is not optional and it is not
-// cosmetic: an undefined UPPER-CASE interpolation name reaches codegen
-// and produces invalid LLVM IR rather than an E2003, which is
-// `an-undefined-uppercase-interpolation-name-reaches-codegen-instead-of-e2003`,
-// filed from this lane.
+// Every `$` in this file is written `\$`.  `$name` in a string literal
+// is interpolation, and MQTT's two reserved prefixes, `$SYS` for a
+// broker's own statistics and `$share/` for a shared subscription, both
+// begin with one.
 
 use std.test
 use mqtttopic

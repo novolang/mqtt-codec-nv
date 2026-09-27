@@ -1,28 +1,28 @@
 // mqttwrite.nv — MQTT packets as bytes.
 //
-// Every body here is a `todo()`; the signatures are the design.
+// An encoder returns bytes.  It does not take a writer and it does not
+// send.
 //
-// AN ENCODER RETURNS BYTES.  It does not take a writer and it does not
-// send: a library does not decide for the program that embeds it that
-// something goes out (`docs/publishing.md` § Design).
+// An encoder refuses what a reader would refuse: a QoS 0 PUBLISH with a
+// packet identifier, a topic name with a wildcard in it, a packet
+// identifier of 0, a 5.0 property on a 3.1.1 connection.  Each is an
+// `MqttEncodeError` rather than a packet a broker closes the connection
+// over.
 //
-// AN ENCODER REFUSES WHAT A READER WOULD REFUSE.  A QoS 0 PUBLISH with
-// a packet identifier, a topic with a wildcard in it, a packet
-// identifier of 0, a 5.0 property on a 3.1.1 connection: every one of
-// them is a `MqttEncodeError` here rather than a paragraph in the
-// README, because a rule that is only written down produces the illegal
-// packet and then a bug report from a broker that closed the connection
-// without saying why.
+// The version is an argument to every call.  A broker answers 3.1.1
+// and 5.0 clients on the same port, so the version belongs to the
+// connection and travels with the call.
 //
-// THE VERSION IS AN ARGUMENT TO EVERY CALL
+// Numbers are written modulo their field's width: a keep-alive, a
+// property's value, a reason code.  Every refusal is about something a
+// peer would refuse, not about a number's size.
 //
-// Not a field on a builder and not a package-level setting.  A broker
-// answers 3.1.1 clients and 5.0 clients on the same port, and the
-// version belongs to the CONNECTION rather than to the process — so it
-// travels with the call, and `FieldNotInVersion` is what a 5.0 field on
-// a 3.1.1 connection gets.
+// Every function here is `@tier(rt)`.
 
 use mqtterr
+use mqttwire
+use mqttpkt
+use mqtttopic
 
 // encode is a whole packet as its wire bytes: the fixed header, the
 // remaining length, and the body.
@@ -39,8 +39,11 @@ use mqtterr
 //         Ok(bytes) => println("${list.len(bytes)}")   // 2
 //         Err(e)    => println(e.message())
 // ```
-pub fn encode(p: MqttPacket, v: MqttVersion) -> Result<[u8], MqttEncodeError>
-    todo("mqtt-codec-nv.mqttwrite.encode")
+pub @tier(rt)
+fn encode(p: MqttPacket, v: MqttVersion) -> Result<[u8], MqttEncodeError>
+    let body = encode_body(p, v)!
+    let head = fixed_header_bytes(p, list.len(body))!
+    Ok(list.concat(head, body))
 
 // encoded_len is how many bytes `encode` would return, without
 // returning them.
@@ -50,8 +53,10 @@ pub fn encode(p: MqttPacket, v: MqttVersion) -> Result<[u8], MqttEncodeError>
 // against a peer's announced `Maximum Packet Size` before it sends.
 // It runs the same refusals as `encode`, so a length that comes back is
 // a packet that will encode.
-pub fn encoded_len(p: MqttPacket, v: MqttVersion) -> Result<Int, MqttEncodeError>
-    todo("mqtt-codec-nv.mqttwrite.encoded_len")
+pub @tier(rt)
+fn encoded_len(p: MqttPacket, v: MqttVersion) -> Result<Int, MqttEncodeError>
+    let wire = encode(p, v)!
+    Ok(list.len(wire))
 
 // encode_body is the packet without its fixed header, for a caller
 // writing the header itself.
@@ -60,8 +65,26 @@ pub fn encoded_len(p: MqttPacket, v: MqttVersion) -> Result<Int, MqttEncodeError
 // DUP bit, and a device that streams a large payload behind a header it
 // already wrote, both want this.  The fixed header is
 // `fixed_header_bytes` over this one's length.
-pub fn encode_body(p: MqttPacket, v: MqttVersion) -> Result<[u8], MqttEncodeError>
-    todo("mqtt-codec-nv.mqttwrite.encode_body")
+pub @tier(rt)
+fn encode_body(p: MqttPacket, v: MqttVersion) -> Result<[u8], MqttEncodeError>
+    if not mqttpkt.kind_in_version(mqttpkt.packet_kind(p), v)
+        return Err(FieldNotInVersion("the AUTH packet", v))
+    match p
+        ConnectPacket(c)     => connect_body(c, v)
+        ConnAckPacket(a)     => connack_body(a, v)
+        PublishPacket(pb)    => publish_body(pb, v)
+        PubAckPacket(a)      => ack_body(a, PubAck, v)
+        PubRecPacket(a)      => ack_body(a, PubRec, v)
+        PubRelPacket(a)      => ack_body(a, PubRel, v)
+        PubCompPacket(a)     => ack_body(a, PubComp, v)
+        SubscribePacket(sb)  => subscribe_body(sb, v)
+        SubAckPacket(a)      => suback_body(a, v)
+        UnsubscribePacket(u) => unsubscribe_body(u, v)
+        UnsubAckPacket(a)    => unsuback_body(a, v)
+        PingReqPacket        => Ok(empty())
+        PingRespPacket       => Ok(empty())
+        DisconnectPacket(d)  => reason_tail(d.reason, d.properties, Disconnect, v)
+        AuthPacket(a)        => reason_tail(a.reason, a.properties, Auth, v)
 
 // fixed_header_bytes is a packet's first byte and its remaining-length
 // varint.
@@ -69,8 +92,12 @@ pub fn encode_body(p: MqttPacket, v: MqttVersion) -> Result<[u8], MqttEncodeErro
 // Takes the body length rather than the body, so a caller streaming a
 // payload it does not hold can still write the header first — which is
 // the only way to publish a message larger than the device's RAM.
-pub fn fixed_header_bytes(p: MqttPacket, body_len: Int) -> Result<[u8], MqttEncodeError>
-    todo("mqtt-codec-nv.mqttwrite.fixed_header_bytes")
+pub @tier(rt)
+fn fixed_header_bytes(p: MqttPacket, body_len: Int) -> Result<[u8], MqttEncodeError>
+    let first = (mqttpkt.kind_byte(mqttpkt.packet_kind(p)) << 4) | mqttpkt.fixed_header_flags(p)
+    match mqttwire.encode_varint(body_len)
+        Err(_)     => Err(PacketTooLargeToWrite(body_len))
+        Ok(length) => Ok(list.append([first as u8], length))
 
 // connect is a CONNECT packet, with the fields a client almost always
 // wants and defaults for the rest.
@@ -80,9 +107,20 @@ pub fn fixed_header_bytes(p: MqttPacket, body_len: Int) -> Result<[u8], MqttEnco
 // `will: None, username: None, password: None, properties: []` at every
 // call site — and from getting the tenth one wrong when a field is
 // added.
-pub fn connect(version: MqttVersion, client_id: Str, keep_alive: Int,
-               clean_start: Bool) -> Result<MqttConnect, MqttEncodeError>
-    todo("mqtt-codec-nv.mqttwrite.connect")
+pub @tier(rt)
+fn connect(version: MqttVersion, client_id: Str, keep_alive: Int,
+           clean_start: Bool) -> Result<MqttConnect, MqttEncodeError>
+    if not mqttwire.is_valid_mqtt_string(client_id)
+        return Err(StringNotWritable(str.len(client_id)))
+    Ok(MqttConnect {
+        version: version,
+        client_id: client_id,
+        clean_start: clean_start,
+        keep_alive: keep_alive,
+        username: None,
+        password: None,
+        will: None,
+        properties: [] })
 
 // publish is a PUBLISH packet, with the packet identifier rule already
 // applied.
@@ -91,9 +129,26 @@ pub fn connect(version: MqttVersion, client_id: Str, keep_alive: Int,
 // constructor cannot build the packet a broker would close the
 // connection over.  Refuses a topic with a wildcard in it, which is
 // the mistake that looks like a broadcast and is a protocol error.
-pub fn publish(topic: Str, payload: [u8], qos: MqttQos, retain: Bool,
-               packet_id: ?Int) -> Result<MqttPublish, MqttEncodeError>
-    todo("mqtt-codec-nv.mqttwrite.publish")
+pub @tier(rt)
+fn publish(topic: Str, payload: [u8], qos: MqttQos, retain: Bool,
+           packet_id: ?Int) -> Result<MqttPublish, MqttEncodeError>
+    if let Some(fault) = mqtttopic.topic_name_fault(topic)
+        return Err(TopicInvalidToWrite(fault))
+    var id: ?Int = None
+    if qos != AtMostOnce
+        match packet_id
+            None    =>
+                return Err(PacketIdRequired(Publish))
+            Some(n) =>
+                id = Some(check_id(n, Publish)!)
+    Ok(MqttPublish {
+        topic: topic,
+        packet_id: id,
+        qos: qos,
+        retain: retain,
+        dup: false,
+        payload: payload,
+        properties: [] })
 
 // subscribe is a SUBSCRIBE for one filter at one QoS, with MQTT 5.0's
 // subscription options at their defaults.
@@ -101,9 +156,18 @@ pub fn publish(topic: Str, payload: [u8], qos: MqttQos, retain: Bool,
 // The overwhelmingly common case in one call.  A caller that wants
 // `no_local` or a retain-handling policy builds the `MqttSubscription`
 // itself.
-pub fn subscribe(packet_id: Int, filter: Str,
-                 qos: MqttQos) -> Result<MqttSubscribe, MqttEncodeError>
-    todo("mqtt-codec-nv.mqttwrite.subscribe")
+pub @tier(rt)
+fn subscribe(packet_id: Int, filter: Str, qos: MqttQos) -> Result<MqttSubscribe, MqttEncodeError>
+    check_id(packet_id, Subscribe)!
+    if let Some(fault) = mqtttopic.topic_filter_fault(filter)
+        return Err(TopicInvalidToWrite(fault))
+    let sub = MqttSubscription {
+        filter: filter,
+        qos: qos,
+        no_local: false,
+        retain_as_published: false,
+        retain_handling: 0 }
+    Ok(MqttSubscribe { packet_id: packet_id, subscriptions: [sub], properties: [] })
 
 // ack is one of the four acknowledgement packets, at a packet
 // identifier.
@@ -112,8 +176,10 @@ pub fn subscribe(packet_id: Int, filter: Str,
 // packet this becomes is decided by the `MqttPacket` variant the caller
 // wraps it in — which is exactly the design decision, and this
 // constructor exists so the shared shape does not read as an accident.
-pub fn ack(packet_id: Int, reason: MqttReasonCode) -> Result<MqttAck, MqttEncodeError>
-    todo("mqtt-codec-nv.mqttwrite.ack")
+pub @tier(rt)
+fn ack(packet_id: Int, reason: MqttReasonCode) -> Result<MqttAck, MqttEncodeError>
+    check_id(packet_id, PubAck)!
+    Ok(MqttAck { packet_id: packet_id, reason: reason, properties: [] })
 
 // disconnect_with is a DISCONNECT carrying a reason, for the version
 // that has one.
@@ -123,9 +189,12 @@ pub fn ack(packet_id: Int, reason: MqttReasonCode) -> Result<MqttAck, MqttEncode
 // refuse: on 3.1.1 an endpoint that found a protocol error closes the
 // socket, and `mqtterr.disconnect_reason`'s value goes in the log
 // instead of on the wire.
-pub fn disconnect_with(reason: MqttReasonCode,
-                       v: MqttVersion) -> Result<MqttDisconnect, MqttEncodeError>
-    todo("mqtt-codec-nv.mqttwrite.disconnect_with")
+pub @tier(rt)
+fn disconnect_with(reason: MqttReasonCode,
+                   v: MqttVersion) -> Result<MqttDisconnect, MqttEncodeError>
+    if v == Mqtt311 and reason.code != mqttpkt.REASON_SUCCESS
+        return Err(FieldNotInVersion("a reason code", v))
+    Ok(MqttDisconnect { reason: reason, properties: [] })
 
 // encode_properties is a MQTT 5.0 property section: its length as a
 // varint, then the properties.
@@ -136,6 +205,302 @@ pub fn disconnect_with(reason: MqttReasonCode,
 // section's size before it commits.  Refuses a property in a packet
 // MQTT 5.0 does not allow it in, and a repeat of one that may not
 // repeat.
-pub fn encode_properties(props: [MqttProperty], kind: MqttPacketKind,
-                         v: MqttVersion) -> Result<[u8], MqttEncodeError>
-    todo("mqtt-codec-nv.mqttwrite.encode_properties")
+pub @tier(rt)
+fn encode_properties(props: [MqttProperty], kind: MqttPacketKind,
+                     v: MqttVersion) -> Result<[u8], MqttEncodeError>
+    property_section(props, kind, false, v)
+
+// ── The bodies ─────────────────────────────────────────────────────
+
+// A new empty byte list.
+@tier(rt)
+fn empty() -> [u8]
+    []
+
+// One byte onto the end of `out`.
+@tier(rt)
+fn put8(var out: [u8], n: Int) -> [u8]
+    out = list.push(out, (n & 0xFF) as u8)
+    out
+
+// A two-byte big-endian integer onto the end of `out`.
+@tier(rt)
+fn put16(var out: [u8], n: Int) -> [u8]
+    out = put8(out, n >> 8)
+    out = put8(out, n)
+    out
+
+// A four-byte big-endian integer onto the end of `out`.
+@tier(rt)
+fn put32(var out: [u8], n: Int) -> [u8]
+    out = put16(out, n >> 16)
+    out = put16(out, n)
+    out
+
+// Binary data as MQTT writes it: a two-byte length and the bytes.
+@tier(rt)
+fn binary(data: [u8]) -> Result<[u8], MqttEncodeError>
+    if list.len(data) > 65535
+        return Err(StringNotWritable(list.len(data)))
+    var out: [u8] = []
+    out = put16(out, list.len(data))
+    out = list.append(out, data)
+    Ok(out)
+
+// A packet identifier, refused unless it is 1 to 65,535.
+@tier(rt)
+fn check_id(id: Int, kind: MqttPacketKind) -> Result<Int, MqttEncodeError>
+    if id < 1 or id > 65535
+        return Err(ZeroPacketIdToWrite(kind))
+    Ok(id)
+
+// A topic name as it goes on the wire, refused unless it is legal.
+@tier(rt)
+fn name_bytes(topic: Str) -> Result<[u8], MqttEncodeError>
+    if let Some(fault) = mqtttopic.topic_name_fault(topic)
+        return Err(TopicInvalidToWrite(fault))
+    mqttwire.encode_string(topic)
+
+// A topic filter as it goes on the wire, refused unless it is legal in
+// this version.
+@tier(rt)
+fn filter_bytes(filter: Str, v: MqttVersion) -> Result<[u8], MqttEncodeError>
+    if let Some(fault) = mqtttopic.topic_filter_fault(filter)
+        return Err(TopicInvalidToWrite(fault))
+    if v == Mqtt311 and mqtttopic.is_shared_filter(filter)
+        return Err(TopicInvalidToWrite(SharedSubscriptionNotInVersion))
+    mqttwire.encode_string(filter)
+
+// Whether a value has the wire shape its identifier gives it.
+@tier(rt)
+fn value_fits(kind: MqttPropertyKind, value: MqttPropertyValue) -> Bool
+    match value
+        PropByte(_)     => kind == KindByte
+        PropTwoByte(_)  => kind == KindTwoByte
+        PropFourByte(_) => kind == KindFourByte
+        PropVarInt(_)   => kind == KindVarInt
+        PropBinary(_)   => kind == KindBinary
+        PropText(_)     => kind == KindText
+        PropPair(_, _)  => kind == KindPair
+
+// One property's value as its bytes.
+@tier(rt)
+fn value_bytes(value: MqttPropertyValue) -> Result<[u8], MqttEncodeError>
+    var out: [u8] = []
+    match value
+        PropByte(n)     =>
+            out = put8(out, n)
+        PropTwoByte(n)  =>
+            out = put16(out, n)
+        PropFourByte(n) =>
+            out = put32(out, n)
+        PropVarInt(n)   =>
+            out = list.append(out, mqttwire.encode_varint(n)!)
+        PropBinary(b)   =>
+            out = list.append(out, binary(b)!)
+        PropText(t)     =>
+            out = list.append(out, mqttwire.encode_string(t)!)
+        PropPair(k, x)  =>
+            out = list.append(out, mqttwire.encode_string(k)!)
+            out = list.append(out, mqttwire.encode_string(x)!)
+    Ok(out)
+
+// Whether a property may appear where it is being written: in a
+// packet of `kind`, or among a CONNECT's will properties.
+@tier(rt)
+fn allowed_here(id: Int, kind: MqttPacketKind, will: Bool) -> Bool
+    if will
+        return mqttpkt.will_property_allowed(id)
+    mqttpkt.property_allowed_in(id, kind)
+
+// A property section: its length as a variable byte integer, then the
+// properties.  On 3.1.1 a section is refused unless it is empty, and
+// an empty one is no bytes at all.
+@tier(rt)
+fn property_section(props: [MqttProperty], kind: MqttPacketKind, will: Bool,
+                    v: MqttVersion) -> Result<[u8], MqttEncodeError>
+    if v == Mqtt311
+        if list.len(props) > 0
+            return Err(FieldNotInVersion("properties", v))
+        return Ok(empty())
+    var body: [u8] = []
+    var seen: [Int] = []
+    for p in props
+        match mqttpkt.property_kind(p.id)
+            None    =>
+                return Err(PropertyNotAllowedToWrite(p.id, kind))
+            Some(k) =>
+                if not value_fits(k, p.value) or not allowed_here(p.id, kind, will)
+                    return Err(PropertyNotAllowedToWrite(p.id, kind))
+        if not mqttpkt.property_repeatable(p.id) and list.contains(seen, p.id)
+            return Err(DuplicatePropertyToWrite(p.id))
+        seen = list.push(seen, p.id)
+        body = list.append(body, mqttwire.encode_varint(p.id)!)
+        body = list.append(body, value_bytes(p.value)!)
+    let length = mqttwire.encode_varint(list.len(body))!
+    Ok(list.concat(length, body))
+
+// The CONNECT's Connect Flags byte.
+@tier(rt)
+fn connect_flags(c: MqttConnect) -> Int
+    var flags = 0
+    if c.username != None
+        flags = flags | 0x80
+    if c.password != None
+        flags = flags | 0x40
+    if c.clean_start
+        flags = flags | 0x02
+    if let Some(w) = c.will
+        flags = flags | 0x04 | (mqttwire.qos_number(w.qos) << 3)
+        if w.retain
+            flags = flags | 0x20
+    flags
+
+// A CONNECT's variable header and payload (§ 3.1).
+@tier(rt)
+fn connect_body(c: MqttConnect, v: MqttVersion) -> Result<[u8], MqttEncodeError>
+    if c.version != v
+        return Err(FieldNotInVersion("a CONNECT for the other version", v))
+    if v == Mqtt311 and c.password != None and c.username == None
+        return Err(FieldNotInVersion("a password without a user name", v))
+    var out: [u8] = []
+    out = list.append(out, mqttwire.encode_string(mqttwire.PROTOCOL_NAME)!)
+    out = put8(out, mqttwire.version_level(v))
+    out = put8(out, connect_flags(c))
+    out = put16(out, c.keep_alive)
+    out = list.append(out, property_section(c.properties, Connect, false, v)!)
+    out = list.append(out, mqttwire.encode_string(c.client_id)!)
+    if let Some(w) = c.will
+        out = list.append(out, property_section(w.properties, Connect, true, v)!)
+        out = list.append(out, name_bytes(w.topic)!)
+        out = list.append(out, binary(w.payload)!)
+    if let Some(name) = c.username
+        out = list.append(out, mqttwire.encode_string(name)!)
+    if let Some(secret) = c.password
+        out = list.append(out, binary(secret)!)
+    Ok(out)
+
+// A CONNACK's variable header (§ 3.2).
+@tier(rt)
+fn connack_body(a: MqttConnAck, v: MqttVersion) -> Result<[u8], MqttEncodeError>
+    var out: [u8] = []
+    out = put8(out, (if a.session_present then 1 else 0))
+    out = put8(out, a.reason.code)
+    out = list.append(out, property_section(a.properties, ConnAck, false, v)!)
+    Ok(out)
+
+// Whether a PUBLISH's properties carry a Topic Alias, which is what
+// lets an MQTT 5.0 PUBLISH have an empty topic (§ 3.3.2.3.4).
+@tier(rt)
+fn has_alias(props: [MqttProperty]) -> Bool
+    mqttpkt.find_property(props, mqttpkt.PROP_TOPIC_ALIAS) != None
+
+// A PUBLISH's variable header and payload (§ 3.3).
+@tier(rt)
+fn publish_body(p: MqttPublish, v: MqttVersion) -> Result<[u8], MqttEncodeError>
+    if p.qos == AtMostOnce
+        if p.packet_id != None
+            return Err(PacketIdForbidden(Publish))
+        if p.dup
+            return Err(DupOnQos0ToWrite)
+    else if p.packet_id == None
+        return Err(PacketIdRequired(Publish))
+    var out: [u8] = []
+    if v == Mqtt50 and p.topic == "" and has_alias(p.properties)
+        out = list.append(out, mqttwire.encode_string(p.topic)!)
+    else
+        out = list.append(out, name_bytes(p.topic)!)
+    if let Some(id) = p.packet_id
+        out = put16(out, check_id(id, Publish)!)
+    out = list.append(out, property_section(p.properties, Publish, false, v)!)
+    Ok(list.append(out, p.payload))
+
+// A reason code and properties that MQTT 5.0 lets a packet leave off
+// when they are success and none: the tail of PUBACK, PUBREC, PUBREL,
+// PUBCOMP, DISCONNECT and AUTH.  3.1.1 has neither.
+@tier(rt)
+fn reason_tail(r: MqttReasonCode, props: [MqttProperty], kind: MqttPacketKind,
+               v: MqttVersion) -> Result<[u8], MqttEncodeError>
+    if v == Mqtt311
+        if r.code != mqttpkt.REASON_SUCCESS
+            return Err(FieldNotInVersion("a reason code", v))
+        return property_section(props, kind, false, v)
+    var out: [u8] = []
+    if r.code == mqttpkt.REASON_SUCCESS and list.len(props) == 0
+        return Ok(out)
+    out = put8(out, r.code)
+    if list.len(props) > 0
+        out = list.append(out, property_section(props, kind, false, v)!)
+    Ok(out)
+
+// PUBACK, PUBREC, PUBREL or PUBCOMP (§ 3.4 to § 3.7).
+@tier(rt)
+fn ack_body(a: MqttAck, kind: MqttPacketKind, v: MqttVersion) -> Result<[u8], MqttEncodeError>
+    var out: [u8] = []
+    out = put16(out, check_id(a.packet_id, kind)!)
+    Ok(list.append(out, reason_tail(a.reason, a.properties, kind, v)!))
+
+// One subscription's options byte (§ 3.8.3.1).
+@tier(rt)
+fn options_byte(sub: MqttSubscription, v: MqttVersion) -> Result<Int, MqttEncodeError>
+    if sub.retain_handling < 0 or sub.retain_handling > 2
+        return Err(BadRetainHandling(sub.retain_handling))
+    let extras = sub.no_local or sub.retain_as_published or sub.retain_handling != 0
+    if v == Mqtt311 and extras
+        return Err(FieldNotInVersion("subscription options", v))
+    var b = mqttwire.qos_number(sub.qos) | (sub.retain_handling << 4)
+    if sub.no_local
+        b = b | 0x04
+    if sub.retain_as_published
+        b = b | 0x08
+    Ok(b)
+
+// A SUBSCRIBE's variable header and payload (§ 3.8).
+@tier(rt)
+fn subscribe_body(sb: MqttSubscribe, v: MqttVersion) -> Result<[u8], MqttEncodeError>
+    if list.len(sb.subscriptions) == 0
+        return Err(EmptySubscription(Subscribe))
+    var out: [u8] = []
+    out = put16(out, check_id(sb.packet_id, Subscribe)!)
+    out = list.append(out, property_section(sb.properties, Subscribe, false, v)!)
+    for sub in sb.subscriptions
+        out = list.append(out, filter_bytes(sub.filter, v)!)
+        out = put8(out, options_byte(sub, v)!)
+    Ok(out)
+
+// A SUBACK's variable header and payload (§ 3.9).
+@tier(rt)
+fn suback_body(a: MqttSubAck, v: MqttVersion) -> Result<[u8], MqttEncodeError>
+    if list.len(a.reasons) == 0
+        return Err(EmptySubscription(SubAck))
+    var out: [u8] = []
+    out = put16(out, check_id(a.packet_id, SubAck)!)
+    out = list.append(out, property_section(a.properties, SubAck, false, v)!)
+    for r in a.reasons
+        out = put8(out, r.code)
+    Ok(out)
+
+// An UNSUBSCRIBE's variable header and payload (§ 3.10).
+@tier(rt)
+fn unsubscribe_body(u: MqttUnsubscribe, v: MqttVersion) -> Result<[u8], MqttEncodeError>
+    if list.len(u.filters) == 0
+        return Err(EmptySubscription(Unsubscribe))
+    var out: [u8] = []
+    out = put16(out, check_id(u.packet_id, Unsubscribe)!)
+    out = list.append(out, property_section(u.properties, Unsubscribe, false, v)!)
+    for f in u.filters
+        out = list.append(out, filter_bytes(f, v)!)
+    Ok(out)
+
+// An UNSUBACK's variable header and payload (§ 3.11).  3.1.1's carries
+// the packet identifier alone.
+@tier(rt)
+fn unsuback_body(a: MqttUnsubAck, v: MqttVersion) -> Result<[u8], MqttEncodeError>
+    if v == Mqtt311 and list.len(a.reasons) > 0
+        return Err(FieldNotInVersion("reason codes", v))
+    var out: [u8] = []
+    out = put16(out, check_id(a.packet_id, UnsubAck)!)
+    out = list.append(out, property_section(a.properties, UnsubAck, false, v)!)
+    for r in a.reasons
+        out = put8(out, r.code)
+    Ok(out)

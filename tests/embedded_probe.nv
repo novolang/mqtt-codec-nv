@@ -1,0 +1,99 @@
+// tests/embedded_probe.nv — the codec on a microcontroller, as firmware
+// that builds for a Cortex-M, boots there and checks its answers.
+//
+// `scripts/shard_audit.sh`'s `core-embedded` row copies this file and
+// the modules it names into a package of their own and runs
+//
+//   novo build --target=nrf52-qemu src/probe.nv
+//
+// which produces a Cortex-M4 ELF or fails.  The same ELF boots under
+//
+//   qemu-system-arm -machine mps2-an386 -nographic -semihosting -kernel probe.elf
+//
+// and writes `PASS: mqtt-codec-embedded` when every check holds.
+//
+// A sensor on a serial link to a cellular module publishes readings and
+// takes commands.  The checks below are that: a PUBLISH fed to the
+// reader one byte at a time, its topic matched against a filter, a
+// PUBLISH and a SUBSCRIBE written, and the limits a device announces.
+//
+// Every module but `mqttdrain` is here, through the `use` lines of the
+// three this file names.  `mqttdrain` reads a stream
+// through the standard library's `Read` trait, which a device build
+// does not have.  The modules are `@tier(rt)`: packets are lists and
+// boxed structs, so they need the device's heap.
+
+use mqtttopic
+use mqttread
+use mqttwrite
+
+// A command for this device: PUBLISH at QoS 1, topic `cmd/7`, packet
+// identifier 10, payload `on`.
+@tier(rt)
+fn command() -> [u8]
+    [0x32 as u8, 0x0b as u8, 0x00 as u8, 0x05 as u8, 0x63 as u8, 0x6d as u8, 0x64 as u8,
+     0x2f as u8, 0x37 as u8, 0x00 as u8, 0x0a as u8, 0x6f as u8, 0x6e as u8]
+
+// The command, fed a byte at a time; `None` until the last byte.
+@tier(rt)
+fn received() -> ?MqttPacket
+    var r = mqttread.reader(Mqtt311, mqttread.embedded_limits())
+    var got: ?MqttPacket = None
+    for b in command()
+        match mqttread.feed_byte(r, b as Int)
+            Err(_)   =>
+                return None
+            Ok(step) =>
+                r = step.reader
+                if step.packet != None
+                    got = step.packet
+    got
+
+// Every answer this probe checks, counted, so a device that disagrees
+// with the host says how many it lost.
+@tier(rt)
+fn score() -> Int
+    var n = 0
+    match received()
+        Some(PublishPacket(p)) =>
+            if p.packet_id == Some(10) and list.len(p.payload) == 2
+                n = n + 1
+            if mqtttopic.matches("cmd/+", p.topic)
+                n = n + 1
+            if not mqtttopic.matches("cmd/+/x", p.topic)
+                n = n + 1
+        _                      =>
+            n = n + 0
+    match mqttwrite.publish("sensor/7/temp", [0x31 as u8, 0x39 as u8], AtLeastOnce, false, Some(3))
+        Err(_) =>
+            n = n + 0
+        Ok(p)  =>
+            match mqttwrite.encoded_len(PublishPacket(p), Mqtt311)
+                Ok(len) =>
+                    if len == 2 + 15 + 2 + 2
+                        n = n + 1
+                Err(_)  =>
+                    n = n + 0
+    match mqttwrite.subscribe(4, "cmd/+", AtLeastOnce)
+        Err(_) =>
+            n = n + 0
+        Ok(s)  =>
+            match mqttwrite.encode(SubscribePacket(s), Mqtt311)
+                Ok(wire) =>
+                    if list.len(wire) == 2 + 2 + 7 + 1
+                        n = n + 1
+                Err(_)   =>
+                    n = n + 0
+    if mqttread.embedded_limits().max_packet == 1024
+        n = n + 1
+    n
+
+@tier(rt)
+fn main() [hw, time]
+    bsp.board.init()
+    if score() == 6
+        hal.uart.write("PASS: mqtt-codec-embedded\n")
+    else
+        hal.uart.write("FAIL: mqtt-codec-embedded\n")
+    loop
+        core.rt.sleep_ms(1000)

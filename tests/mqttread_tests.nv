@@ -1,7 +1,5 @@
 // tests/mqttread_tests.nv — the API tests for the reader and the
-// writer, written against the signatures.
-//
-// They COMPILE today and they FAIL at run with `not implemented`.
+// writer.
 //
 // `test_drain_over_a_buffer_costs_nothing` is the one the package's
 // `core` claim rests on, and the compiler decides it before the run
@@ -10,6 +8,7 @@
 
 use std.test
 use mqttread
+use mqttdrain
 use mqttwrite
 use mqttpkt
 use mqtterr
@@ -42,12 +41,14 @@ fn test_a_scan_of_a_whole_packet_gives_its_length() [io]
         Complete(n)     => test.assert(n == 2)
         NeedMore        => test.fail("two bytes are the whole of a PINGREQ")
         BadFirstByte(_) => test.fail("12 is PINGREQ")
+        BadLength(_)    => test.fail("a remaining length of 0 is one byte")
 
     test.case("a prefix asks for more")
     match mqttread.scan([0xC0 as u8])
         NeedMore        => test.assert(true)
         Complete(_)     => test.fail("the remaining length has not arrived")
         BadFirstByte(_) => test.fail("12 is a legal packet type")
+        BadLength(_)    => test.fail("no remaining length has arrived")
 
     test.case("and a reserved packet type has no resynchronising")
     // Type 0 in the high nibble.  MQTT has no framing outside the
@@ -188,8 +189,8 @@ fn test_a_packet_encodes_to_the_bytes_the_specification_prints() [io]
         Err(_)    => test.fail("a PINGREQ is legal in both versions")
         Ok(bytes) =>
             test.assert(list.len(bytes) == 2)
-            test.assert(bytes[0] as Int == 0xC0)
-            test.assert(bytes[1] as Int == 0x00)
+            test.assert((bytes[0] as Int) == 0xC0)
+            test.assert((bytes[1] as Int) == 0x00)
 
     test.case("and encoded_len is the same arithmetic without the bytes")
     match mqttwrite.encoded_len(PingReqPacket, Mqtt311)
@@ -306,8 +307,7 @@ fn test_a_property_section_can_be_written_on_its_own() [io]
 
 @test
 fn test_drain_over_a_buffer_costs_nothing() [io]
-    // THE CLAIM THIS PACKAGE'S `core` LAYER RESTS ON, and the compiler
-    // has already decided it by the time this runs.  `drain<S: Read[e]>`
+    // The compiler decides this before the run starts.  `drain<S: Read[e]>`
     // binds the standard library's `Read` effect parameter;
     // `impl Read[] for Buffer` supplies nothing; so this function's row
     // is `[io]` for the `println` in `test.fail` alone.  Had `drain`
@@ -316,7 +316,7 @@ fn test_drain_over_a_buffer_costs_nothing() [io]
     // assertion.
     test.case("drain over an in-memory Buffer")
     let src = Buffer.from_str("")
-    match mqttread.drain(a_reader(), src)
+    match mqttdrain.drain(a_reader(), src)
         Ok(d)  => test.assert(list.len(d.packets) == 0)
         Err(_) => test.fail("an empty source produces no packets and no fault")
     src.drop()

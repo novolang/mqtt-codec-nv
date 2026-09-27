@@ -1,36 +1,25 @@
 // mqtttopic.nv — topic names, topic filters, and the matching rule.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
-// THE MATCH IS A PURE FUNCTION, AND THAT IS THE POINT OF THE MODULE
-//
-//     pub fn matches(filter: Str, name: Str) -> Bool
-//
-// Everything a broker does is downstream of this one predicate, and
-// every broker that has ever been written has got some corner of it
-// wrong.  Making it a function with no state, no allocation and no
-// dependency on anything else in this package means it can be tested
-// against the specification's own table, fuzzed against a reference
-// implementation, and called from a subscription index without dragging
-// a codec in.
-//
-// The corners, each of which is an assertion in `tests/`:
+// `matches(filter, name)` is the predicate a broker delivers messages
+// by.  It holds no state and depends on nothing else in the package, so
+// a subscription index can call it without a codec.  The rules it
+// follows, from MQTT 5.0 § 4.7:
 //
 //   - `#` matches the parent level too: `sport/#` matches `sport`.
-//   - `+` matches ONE level and matches an EMPTY one: `sport/+/x`
+//   - `+` matches one level, and matches an empty one: `sport/+/x`
 //     matches `sport//x`.
 //   - A topic beginning `$` is matched by neither `#` nor `+` at the
 //     first level.  `$SYS/#` matches `$SYS/a`; `#` does not.
 //   - A filter is a filter and a name is a name: a PUBLISH topic with a
 //     wildcard in it is a protocol error, not a broadcast.
 //
-// WHY EVERY CHECK COMES IN TWO FORMS
+// Every check comes in two forms.  `is_valid_topic_name` answers a
+// caller that branches; `topic_name_fault` answers one that has to tell
+// a person why, with the byte offset.
 //
-// `is_valid_topic_name` answers a caller that wants to branch;
-// `topic_name_fault` answers one that wants to tell a person WHY, with
-// the byte offset.  A single function returning `?MqttTopicFault` would
-// have made the common case read `if topic_name_fault(t) == None`,
-// which is a double negative in a hot path.
+// Every function here is `@tier(rt)`.
+
+use mqttwire
 
 // MqttTopicFault is why a string is not a legal topic name or topic
 // filter.
@@ -83,34 +72,79 @@ pub enum MqttTopicFault
 //     println("${mqtttopic.is_valid_topic_name("sport/tennis")}")   // true
 //     println("${mqtttopic.is_valid_topic_name("sport/+")}")        // false
 // ```
-pub fn is_valid_topic_name(name: Str) -> Bool
-    todo("mqtt-codec-nv.mqtttopic.is_valid_topic_name")
+pub @tier(rt)
+fn is_valid_topic_name(name: Str) -> Bool
+    topic_name_fault(name) == None
 
 // is_valid_topic_filter says whether a string may be a SUBSCRIBE
 // filter.
 //
 // Wildcards allowed, in the two places MQTT allows them: `+` as a whole
 // level anywhere, `#` as a whole level at the end.
-pub fn is_valid_topic_filter(filter: Str) -> Bool
-    todo("mqtt-codec-nv.mqtttopic.is_valid_topic_filter")
+pub @tier(rt)
+fn is_valid_topic_filter(filter: Str) -> Bool
+    topic_filter_fault(filter) == None
 
 // topic_name_fault is why a string is not a legal topic name, or `None`
 // if it is one.
 //
 // The form for a caller that has to tell a person what is wrong with
 // the topic in their configuration file.
-pub fn topic_name_fault(name: Str) -> ?MqttTopicFault
-    todo("mqtt-codec-nv.mqtttopic.topic_name_fault")
+pub @tier(rt)
+fn topic_name_fault(name: Str) -> ?MqttTopicFault
+    let n = str.len(name)
+    if n == 0
+        return Some(EmptyTopic)
+    if n > TOPIC_MAX
+        return Some(TopicTooLong(n))
+    let raw = mqttwire.str_bytes(name)
+    for i in 0..n
+        let c = raw[i] as Int
+        if c == '+' or c == '#'
+            return Some(WildcardInName(i))
+        if c == 0
+            return Some(NulInTopic(i))
+    utf8_topic_fault(raw)
 
 // topic_filter_fault is why a string is not a legal topic filter, or
 // `None` if it is one.
-pub fn topic_filter_fault(filter: Str) -> ?MqttTopicFault
-    todo("mqtt-codec-nv.mqtttopic.topic_filter_fault")
+pub @tier(rt)
+fn topic_filter_fault(filter: Str) -> ?MqttTopicFault
+    let n = str.len(filter)
+    if n == 0
+        return Some(EmptyTopic)
+    if n > TOPIC_MAX
+        return Some(TopicTooLong(n))
+    let raw = mqttwire.str_bytes(filter)
+    var start = 0
+    if is_shared_filter(filter)
+        let group_end = level_end(raw, SHARE_PREFIX_LEN)
+        if group_end == SHARE_PREFIX_LEN
+            return Some(EmptyShareGroup)
+        for i in SHARE_PREFIX_LEN..group_end
+            let c = raw[i] as Int
+            if c == '+' or c == '#'
+                return Some(WildcardInShareGroup(i))
+        if group_end + 1 >= n
+            return Some(EmptyTopic)
+        start = group_end + 1
+    for i in start..n
+        let c = raw[i] as Int
+        if c == 0
+            return Some(NulInTopic(i))
+        if c == '+' or c == '#'
+            let whole_before = i == start or (raw[i - 1] as Int) == '/'
+            let whole_after = i == n - 1 or (raw[i + 1] as Int) == '/'
+            if not whole_before or not whole_after
+                return Some(WildcardNotWholeLevel(i))
+            if c == '#' and i != n - 1
+                return Some(MultiLevelNotLast(i))
+    utf8_topic_fault(raw)
 
 // matches says whether a topic name is delivered to a subscription
 // holding this filter.
 //
-// THE ONE FUNCTION EVERY BROKER IS BUILT ON.  Pure, allocation-free,
+// The predicate every broker is built on.  Pure, allocation-free,
 // and independent of everything else in this package, so it can be
 // tested against the specification's own table and called from a
 // subscription index without a codec attached.
@@ -132,8 +166,30 @@ pub fn topic_filter_fault(filter: Str) -> ?MqttTopicFault
 //     // and neither wildcard reaches a $-topic at the first level.
 //     println("${mqtttopic.matches("#", "\$SYS/broker")}")            // false
 // ```
-pub fn matches(filter: Str, name: Str) -> Bool
-    todo("mqtt-codec-nv.mqtttopic.matches")
+pub @tier(rt)
+fn matches(filter: Str, name: Str) -> Bool
+    if not is_valid_topic_filter(filter) or not is_valid_topic_name(name)
+        return false
+    let first = str.byte_at_or(filter, 0, 0)
+    if is_dollar_topic(name) and (first == '+' or first == '#')
+        return false
+    let flen = str.len(filter)
+    let nlen = str.len(name)
+    var fi = 0
+    var ni = 0
+    for _ in 0..level_count(filter)
+        let c = str.byte_at_or(filter, fi, 0)
+        if c == '#'
+            return true
+        if ni > nlen
+            return false
+        let fe = text_level_end(filter, fi)
+        let ne = text_level_end(name, ni)
+        if c != '+' and not same_level(filter, fi, fe, name, ni, ne)
+            return false
+        fi = fe + 1
+        ni = ne + 1
+    ni > nlen
 
 // level_count is how many levels a topic or filter has — the number of
 // `/`-separated segments.
@@ -142,16 +198,25 @@ pub fn matches(filter: Str, name: Str) -> Bool
 // zero.  For a subscription index that buckets by depth before it
 // matches, which is the cheapest thing a broker can do to avoid calling
 // `matches` at all.
-pub fn level_count(topic: Str) -> Int
-    todo("mqtt-codec-nv.mqtttopic.level_count")
+pub @tier(rt)
+fn level_count(topic: Str) -> Int
+    let n = str.len(topic)
+    if n == 0
+        return 0
+    var count = 1
+    for i in 0..n
+        if str.byte_at_or(topic, i, 0) == '/'
+            count = count + 1
+    count
 
 // is_dollar_topic says whether a topic's first level begins with `$`.
 //
 // The rule that keeps `#` from subscribing to a broker's own statistics
 // by accident.  Exported because a broker publishing its `$SYS` tree
 // needs the same answer.
-pub fn is_dollar_topic(name: Str) -> Bool
-    todo("mqtt-codec-nv.mqtttopic.is_dollar_topic")
+pub @tier(rt)
+fn is_dollar_topic(name: Str) -> Bool
+    str.byte_at_or(name, 0, 0) == '$'
 
 // is_shared_filter says whether a filter is a shared subscription —
 // `$share/<group>/<filter>` (MQTT 5.0 § 4.8.2).
@@ -160,13 +225,23 @@ pub fn is_dollar_topic(name: Str) -> Bool
 // refuses one with `SharedSubscriptionNotInVersion`.  This predicate
 // answers without regard to version, because recognising the shape is
 // what tells a broker to refuse.
-pub fn is_shared_filter(filter: Str) -> Bool
-    todo("mqtt-codec-nv.mqtttopic.is_shared_filter")
+pub @tier(rt)
+fn is_shared_filter(filter: Str) -> Bool
+    if str.len(filter) < SHARE_PREFIX_LEN
+        return false
+    for i in 0..SHARE_PREFIX_LEN
+        if str.byte_at_or(filter, i, 0) != str.byte_at_or(SHARE_PREFIX, i, 0)
+            return false
+    true
 
 // share_group is the group name of a shared subscription, or `None` for
 // a filter that is not one.
-pub fn share_group(filter: Str) -> ?Str
-    todo("mqtt-codec-nv.mqtttopic.share_group")
+pub @tier(rt)
+fn share_group(filter: Str) -> ?Str
+    if not is_shared_filter(filter)
+        return None
+    let raw = mqttwire.str_bytes(filter)
+    Some(mqttwire.text_of(raw, SHARE_PREFIX_LEN, level_end(raw, SHARE_PREFIX_LEN)))
 
 // share_filter is the filter part of a shared subscription — what
 // `matches` should actually be given — or `None` for a filter that is
@@ -175,5 +250,57 @@ pub fn share_group(filter: Str) -> ?Str
 // The split exists because a broker matches on the second half and
 // load-balances on the first, and a broker that passed the whole
 // `$share/g/sport/#` string to `matches` would deliver nothing.
-pub fn share_filter(filter: Str) -> ?Str
-    todo("mqtt-codec-nv.mqtttopic.share_filter")
+pub @tier(rt)
+fn share_filter(filter: Str) -> ?Str
+    if not is_shared_filter(filter)
+        return None
+    let raw = mqttwire.str_bytes(filter)
+    let group_end = level_end(raw, SHARE_PREFIX_LEN)
+    if group_end >= list.len(raw)
+        return None
+    Some(mqttwire.text_of(raw, group_end + 1, list.len(raw)))
+
+// The longest topic a two-byte length prefix can describe.
+const TOPIC_MAX = 65535
+
+// What every shared subscription begins with (MQTT 5.0 § 4.8.2).
+const SHARE_PREFIX = "\$share/"
+
+// The length of that prefix.
+const SHARE_PREFIX_LEN = 7
+
+// The offset of the `/` that ends the level starting at `from`, or the
+// length when the level runs to the end.
+@tier(rt)
+fn level_end(raw: [u8], from: Int) -> Int
+    for i in from..list.len(raw)
+        if (raw[i] as Int) == '/'
+            return i
+    list.len(raw)
+
+// The first byte that is not well-formed UTF-8, as a fault.
+@tier(rt)
+fn utf8_topic_fault(raw: [u8]) -> ?MqttTopicFault
+    let bad = mqttwire.utf8_fault(raw, 0, list.len(raw))
+    if bad >= 0
+        return Some(BadUtf8Topic(bad))
+    None
+
+// The offset of the `/` that ends the level of `t` starting at `from`,
+// or the length when the level runs to the end.
+@tier(rt)
+fn text_level_end(t: Str, from: Int) -> Int
+    for i in from..str.len(t)
+        if str.byte_at_or(t, i, 0) == '/'
+            return i
+    str.len(t)
+
+// Whether `a[a_lo..a_hi]` and `b[b_lo..b_hi]` are the same bytes.
+@tier(rt)
+fn same_level(a: Str, a_lo: Int, a_hi: Int, b: Str, b_lo: Int, b_hi: Int) -> Bool
+    if a_hi - a_lo != b_hi - b_lo
+        return false
+    for i in 0..a_hi - a_lo
+        if str.byte_at_or(a, a_lo + i, 0) != str.byte_at_or(b, b_lo + i, 0)
+            return false
+    true

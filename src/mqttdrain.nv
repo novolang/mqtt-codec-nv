@@ -1,0 +1,45 @@
+// mqttdrain.nv — reading packets from a stream until it is empty.
+//
+// The one module that reads from a source rather than from bytes the
+// caller already holds.  It binds the standard library's `Read` trait,
+// which a device build does not have, so it sits apart from `mqttread`
+// and a device build leaves it out.
+
+use mqttread
+
+// MqttDrained is a reader and every packet a drain produced.
+pub struct MqttDrained
+    reader: MqttReader
+    packets: [MqttPacket]
+
+// How much a drain asks its source for at a time.
+const DRAIN_CHUNK = 4096
+
+// drain reads from `src` until it stops giving, and returns every
+// packet that came out.
+//
+// `S: Read[e]` binds the effect parameter of the standard library's
+// `Read` trait, and the effect row is `[e]`: whatever the impl behind
+// `S` costs.  Reading a `TcpStream` costs `[io, net]`, and reading an
+// in-memory `Buffer` costs nothing (SPEC § 5.6).  It is the only
+// function in the package with an effect row.
+//
+// A read that fails ends the drain with `SourceReadFailed`, carrying
+// the source's own message.  Bytes that do not yet make a whole packet
+// stay in the reader that comes back.
+pub fn drain<S: Read[e]>(r: MqttReader, src: S) -> Result<MqttDrained, MqttDecodeError> [e]
+    var cur = r
+    var packets: [MqttPacket] = []
+    loop
+        match src.read(DRAIN_CHUNK)
+            Err(e)    =>
+                return Err(SourceReadFailed(e.message()))
+            Ok(chunk) =>
+                if bytes.len(chunk) == 0
+                    return Ok(MqttDrained { reader: cur, packets: packets })
+                var step = mqttread.feed(cur, bytes.to_byte_list(chunk))!
+                for _ in 0..mqttread.pending_len(step.reader) + 1
+                    if let Some(p) = step.packet
+                        packets = list.push(packets, p)
+                        step = mqttread.take(step.reader)!
+                cur = step.reader
