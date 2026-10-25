@@ -6,6 +6,8 @@
 // and a device build leaves it out.
 
 use mqttread
+use mqtterr
+use mqttpkt
 
 // MqttDrained is a reader and every packet a drain produced.
 pub struct MqttDrained

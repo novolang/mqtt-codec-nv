@@ -20,6 +20,8 @@
 // Every function here is `@tier(rt)`.
 
 use mqttpkt
+use mqtttopic
+use mqttwire
 
 // MqttDecodeError is why a byte stream is not a well-formed MQTT
 // packet.

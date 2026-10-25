@@ -13,6 +13,7 @@ use mqttdrain
 use mqttwrite
 use mqttwire
 use mqtttopic
+use mqttpkt
 
 fn nibble(c: Int) -> Int
     if c >= '0' and c <= '9'

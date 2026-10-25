@@ -13,6 +13,8 @@ use mqttpkt
 use mqtterr
 use mqttread
 use mqttwrite
+use mqtttopic
+use mqttwire
 
 fn all_kinds() -> [MqttPacketKind]
     [Connect, ConnAck, Publish, PubAck, PubRec, PubRel, PubComp, Subscribe, SubAck,

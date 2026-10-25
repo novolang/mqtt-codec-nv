@@ -15,6 +15,7 @@ use mqttread
 use mqttwrite
 use mqttpkt
 use mqtttopic
+use mqttwire
 
 // A linear congruential generator: the state and the next draw.
 struct Draw

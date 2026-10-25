@@ -12,6 +12,7 @@ use std.str
 use mqttread
 use mqttwrite
 use mqttpkt
+use mqttwire
 
 // The value of one hex digit, or -1.
 fn nibble(c: Int) -> Int

@@ -9,6 +9,7 @@
 
 use std.test
 use mqttpkt
+use mqttwire
 
 fn success() -> MqttReasonCode
     MqttReasonCode { code: mqttpkt.REASON_SUCCESS }

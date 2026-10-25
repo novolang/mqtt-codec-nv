@@ -12,6 +12,7 @@ use mqttdrain
 use mqttwrite
 use mqttpkt
 use mqtterr
+use mqttwire
 
 // A PINGREQ: packet type 12 in the high nibble, remaining length 0.
 // The smallest MQTT packet there is.

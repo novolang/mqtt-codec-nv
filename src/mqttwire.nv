@@ -23,6 +23,8 @@
 // nearly every packet, and the AUTH packet.  `kind_in_version` and
 // `MqttDecodeError.PacketNotInVersion` are how the difference is
 // enforced rather than assumed.
+use mqtterr
+
 pub enum MqttVersion
     // MQTT 3.1.1 — OASIS, 2014.  Protocol level 4.
     Mqtt311

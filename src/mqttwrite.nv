@@ -226,15 +226,15 @@ fn put8(var out: [u8], n: Int) -> [u8]
 // A two-byte big-endian integer onto the end of `out`.
 @tier(rt)
 fn put16(var out: [u8], n: Int) -> [u8]
-    out = put8(out, n >> 8)
-    out = put8(out, n)
+    out = put8(var out, n >> 8)
+    out = put8(var out, n)
     out
 
 // A four-byte big-endian integer onto the end of `out`.
 @tier(rt)
 fn put32(var out: [u8], n: Int) -> [u8]
-    out = put16(out, n >> 16)
-    out = put16(out, n)
+    out = put16(var out, n >> 16)
+    out = put16(var out, n)
     out
 
 // Binary data as MQTT writes it: a two-byte length and the bytes.
@@ -243,7 +243,7 @@ fn binary(data: [u8]) -> Result<[u8], MqttEncodeError>
     if list.len(data) > 65535
         return Err(StringNotWritable(list.len(data)))
     var out: [u8] = []
-    out = put16(out, list.len(data))
+    out = put16(var out, list.len(data))
     out = list.append(out, data)
     Ok(out)
 
@@ -289,11 +289,11 @@ fn value_bytes(value: MqttPropertyValue) -> Result<[u8], MqttEncodeError>
     var out: [u8] = []
     match value
         PropByte(n)     =>
-            out = put8(out, n)
+            out = put8(var out, n)
         PropTwoByte(n)  =>
-            out = put16(out, n)
+            out = put16(var out, n)
         PropFourByte(n) =>
-            out = put32(out, n)
+            out = put32(var out, n)
         PropVarInt(n)   =>
             out = list.append(out, mqttwire.encode_varint(n)!)
         PropBinary(b)   =>
@@ -365,9 +365,9 @@ fn connect_body(c: MqttConnect, v: MqttVersion) -> Result<[u8], MqttEncodeError>
         return Err(FieldNotInVersion("a password without a user name", v))
     var out: [u8] = []
     out = list.append(out, mqttwire.encode_string(mqttwire.PROTOCOL_NAME)!)
-    out = put8(out, mqttwire.version_level(v))
-    out = put8(out, connect_flags(c))
-    out = put16(out, c.keep_alive)
+    out = put8(var out, mqttwire.version_level(v))
+    out = put8(var out, connect_flags(c))
+    out = put16(var out, c.keep_alive)
     out = list.append(out, property_section(c.properties, Connect, false, v)!)
     out = list.append(out, mqttwire.encode_string(c.client_id)!)
     if let Some(w) = c.will
@@ -384,8 +384,8 @@ fn connect_body(c: MqttConnect, v: MqttVersion) -> Result<[u8], MqttEncodeError>
 @tier(rt)
 fn connack_body(a: MqttConnAck, v: MqttVersion) -> Result<[u8], MqttEncodeError>
     var out: [u8] = []
-    out = put8(out, (if a.session_present then 1 else 0))
-    out = put8(out, a.reason.code)
+    out = put8(var out, (if a.session_present then 1 else 0))
+    out = put8(var out, a.reason.code)
     out = list.append(out, property_section(a.properties, ConnAck, false, v)!)
     Ok(out)
 
@@ -411,7 +411,7 @@ fn publish_body(p: MqttPublish, v: MqttVersion) -> Result<[u8], MqttEncodeError>
     else
         out = list.append(out, name_bytes(p.topic)!)
     if let Some(id) = p.packet_id
-        out = put16(out, check_id(id, Publish)!)
+        out = put16(var out, check_id(id, Publish)!)
     out = list.append(out, property_section(p.properties, Publish, false, v)!)
     Ok(list.append(out, p.payload))
 
@@ -428,7 +428,7 @@ fn reason_tail(r: MqttReasonCode, props: [MqttProperty], kind: MqttPacketKind,
     var out: [u8] = []
     if r.code == mqttpkt.REASON_SUCCESS and list.len(props) == 0
         return Ok(out)
-    out = put8(out, r.code)
+    out = put8(var out, r.code)
     if list.len(props) > 0
         out = list.append(out, property_section(props, kind, false, v)!)
     Ok(out)
@@ -437,7 +437,7 @@ fn reason_tail(r: MqttReasonCode, props: [MqttProperty], kind: MqttPacketKind,
 @tier(rt)
 fn ack_body(a: MqttAck, kind: MqttPacketKind, v: MqttVersion) -> Result<[u8], MqttEncodeError>
     var out: [u8] = []
-    out = put16(out, check_id(a.packet_id, kind)!)
+    out = put16(var out, check_id(a.packet_id, kind)!)
     Ok(list.append(out, reason_tail(a.reason, a.properties, kind, v)!))
 
 // One subscription's options byte (§ 3.8.3.1).
@@ -461,11 +461,11 @@ fn subscribe_body(sb: MqttSubscribe, v: MqttVersion) -> Result<[u8], MqttEncodeE
     if list.len(sb.subscriptions) == 0
         return Err(EmptySubscription(Subscribe))
     var out: [u8] = []
-    out = put16(out, check_id(sb.packet_id, Subscribe)!)
+    out = put16(var out, check_id(sb.packet_id, Subscribe)!)
     out = list.append(out, property_section(sb.properties, Subscribe, false, v)!)
     for sub in sb.subscriptions
         out = list.append(out, filter_bytes(sub.filter, v)!)
-        out = put8(out, options_byte(sub, v)!)
+        out = put8(var out, options_byte(sub, v)!)
     Ok(out)
 
 // A SUBACK's variable header and payload (§ 3.9).
@@ -474,10 +474,10 @@ fn suback_body(a: MqttSubAck, v: MqttVersion) -> Result<[u8], MqttEncodeError>
     if list.len(a.reasons) == 0
         return Err(EmptySubscription(SubAck))
     var out: [u8] = []
-    out = put16(out, check_id(a.packet_id, SubAck)!)
+    out = put16(var out, check_id(a.packet_id, SubAck)!)
     out = list.append(out, property_section(a.properties, SubAck, false, v)!)
     for r in a.reasons
-        out = put8(out, r.code)
+        out = put8(var out, r.code)
     Ok(out)
 
 // An UNSUBSCRIBE's variable header and payload (§ 3.10).
@@ -486,7 +486,7 @@ fn unsubscribe_body(u: MqttUnsubscribe, v: MqttVersion) -> Result<[u8], MqttEnco
     if list.len(u.filters) == 0
         return Err(EmptySubscription(Unsubscribe))
     var out: [u8] = []
-    out = put16(out, check_id(u.packet_id, Unsubscribe)!)
+    out = put16(var out, check_id(u.packet_id, Unsubscribe)!)
     out = list.append(out, property_section(u.properties, Unsubscribe, false, v)!)
     for f in u.filters
         out = list.append(out, filter_bytes(f, v)!)
@@ -499,8 +499,8 @@ fn unsuback_body(a: MqttUnsubAck, v: MqttVersion) -> Result<[u8], MqttEncodeErro
     if v == Mqtt311 and list.len(a.reasons) > 0
         return Err(FieldNotInVersion("reason codes", v))
     var out: [u8] = []
-    out = put16(out, check_id(a.packet_id, UnsubAck)!)
+    out = put16(var out, check_id(a.packet_id, UnsubAck)!)
     out = list.append(out, property_section(a.properties, UnsubAck, false, v)!)
     for r in a.reasons
-        out = put8(out, r.code)
+        out = put8(var out, r.code)
     Ok(out)

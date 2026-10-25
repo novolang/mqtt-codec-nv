@@ -29,6 +29,7 @@
 use mqttwire
 use mqttpkt
 use mqtttopic
+use mqtterr
 
 // MqttScan is what a look at a partial buffer concluded.
 //
