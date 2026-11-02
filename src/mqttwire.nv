@@ -16,6 +16,8 @@
 // device runtime provides, and every loop is a `for` over a range known
 // before it starts.
 
+use mqtterr
+
 // MqttVersion is which of the two protocols a packet belongs to.
 //
 // `Mqtt311` is the one every constrained device speaks and the one a
@@ -23,8 +25,6 @@
 // nearly every packet, and the AUTH packet.  `kind_in_version` and
 // `MqttDecodeError.PacketNotInVersion` are how the difference is
 // enforced rather than assumed.
-use mqtterr
-
 pub enum MqttVersion
     // MQTT 3.1.1 — OASIS, 2014.  Protocol level 4.
     Mqtt311

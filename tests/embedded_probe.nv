@@ -26,6 +26,8 @@
 use mqtttopic
 use mqttread
 use mqttwrite
+use mqttpkt
+use mqttwire
 
 // A command for this device: PUBLISH at QoS 1, topic `cmd/7`, packet
 // identifier 10, payload `on`.

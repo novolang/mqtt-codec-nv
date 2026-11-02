@@ -19,6 +19,11 @@ stability   = "experimental"
 # `@tier(rt)`: packets need the device's heap.
 layer       = "core"
 
+# `mqttdrain` reads a stream through the standard library's `Read` trait,
+# which a device build does not have, so the embedded probe and the effect
+# budget treat it as the thin host half beside the core.
+host_modules = ["mqttdrain"]
+
 category    = "networking"
 
 tags        = ["mqtt", "mqtt5", "mqtt311", "codec", "packet", "sans-io", "iot", "embedded", "pubsub"]
