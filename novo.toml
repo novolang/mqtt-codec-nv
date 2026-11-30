@@ -1,6 +1,6 @@
 [package]
 name        = "mqtt-codec-nv"
-version     = "0.1.2"
+version     = "0.1.3"
 description = "MQTT 3.1.1 and 5.0 packets to and from bytes with no socket under them: every control packet as a typed value, the variable-length integer, topic-name and topic-filter validation with the wildcard-matching rule as a pure function, QoS as a type, and a feed-and-drain reader."
 license     = "Apache-2.0"
 
@@ -29,7 +29,7 @@ category    = "networking"
 tags        = ["mqtt", "mqtt5", "mqtt311", "codec", "packet", "sans-io", "iot", "embedded", "pubsub"]
 repository  = "https://github.com/novolang/mqtt-codec-nv"
 maintainers = ["novo-lang"]
-novo        = ">= 0.23.0"
+novo        = ">= 0.26.7"
 
 [docs.pages]
 "README.md" = "MQTT packets, without a broker"

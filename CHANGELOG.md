@@ -4,6 +4,14 @@ Every published version, newest first. This file is on the publish
 allow-list, so it travels with the package: it is the only thing a
 consumer deciding whether to upgrade can read.
 
+## 0.1.3 — 2026-11-30
+
+### Changed
+
+- The reader of the packet body takes its two-byte and four-byte big-endian fields with `bytes.read_u16_be` and `bytes.read_u32_be` instead of two private helpers.  No signature and no answer changes.  The embedded probe image is 128 bytes smaller.
+
+This release requires novo 0.26.7 or later: from that release on the readers of `std.bytes` over a `[u8]` link no more code than the helpers they replace.
+
 ## 0.1.2 — 2026-11-03
 
 This release requires novo 0.23.0 or later.

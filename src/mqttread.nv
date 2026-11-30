@@ -355,17 +355,6 @@ fn need(d: Dec, at: Int, n: Int) -> Result<Int, MqttDecodeError>
         return Err(PacketTooShort(list.len(d.b), at + n))
     Ok(at + n)
 
-// The two-byte big-endian integer at `at`.  The caller has checked
-// both bytes are there.
-@tier(rt)
-fn u16_at(b: [u8], at: Int) -> Int
-    (b[at] as Int << 8) | b[at + 1] as Int
-
-// The four-byte big-endian integer at `at`.
-@tier(rt)
-fn u32_at(b: [u8], at: Int) -> Int
-    (u16_at(b, at) << 16) | u16_at(b, at + 2)
-
 // A refusal unless the packet ends at `at`.
 @tier(rt)
 fn finish(d: Dec, at: Int, kind: MqttPacketKind) -> Result<Int, MqttDecodeError>
@@ -379,7 +368,7 @@ fn finish(d: Dec, at: Int, kind: MqttPacketKind) -> Result<Int, MqttDecodeError>
 fn packet_id(d: Dec, at: Int, kind: MqttPacketKind) -> Result<Int, MqttDecodeError>
     if at + 2 > list.len(d.b)
         return Err(MissingPacketId(kind))
-    let id = u16_at(d.b, at)
+    let id = bytes.read_u16_be(d.b, at)
     if id == 0
         return Err(ZeroPacketId(kind))
     Ok(id)
@@ -392,7 +381,7 @@ struct BinaryRead
 @tier(rt)
 fn binary_at(d: Dec, at: Int) -> Result<BinaryRead, MqttDecodeError>
     need(d, at, 2)!
-    let n = u16_at(d.b, at)
+    let n = bytes.read_u16_be(d.b, at)
     if at + 2 + n > list.len(d.b)
         return Err(StringOverrunsPacket(at, n))
     Ok(BinaryRead { data: list.slice(d.b, at + 2, at + 2 + n), next: at + 2 + n })
@@ -418,11 +407,11 @@ fn property_at(d: Dec, id: Int, kind: MqttPropertyKind,
                 next: at + 1 })
         KindTwoByte  =>
             need(d, at, 2)!
-            Ok(PropRead { property: MqttProperty { id: id, value: PropTwoByte(u16_at(d.b, at)) },
+            Ok(PropRead { property: MqttProperty { id: id, value: PropTwoByte(bytes.read_u16_be(d.b, at)) },
                 next: at + 2 })
         KindFourByte =>
             need(d, at, 4)!
-            Ok(PropRead { property: MqttProperty { id: id, value: PropFourByte(u32_at(d.b, at)) },
+            Ok(PropRead { property: MqttProperty { id: id, value: PropFourByte(bytes.read_u32_be(d.b, at)) },
                 next: at + 4 })
         KindVarInt   =>
             match mqttwire.decode_varint(d.b, at)
@@ -536,7 +525,7 @@ fn decode_connect(d0: Dec, at0: Int) -> Result<MqttPacket, MqttDecodeError>
         return Err(BadFixedHeaderFlags(Connect, flags))
     if will_qos == 3
         return Err(BadQosValue(3, at + 1))
-    let keep_alive = u16_at(d.b, at + 2)
+    let keep_alive = bytes.read_u16_be(d.b, at + 2)
     at = at + 4
     let props = props_at(d, at, Connect, false)!
     at = props.next
